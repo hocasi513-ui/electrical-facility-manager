@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>⚡ 전기 설비 관리 시스템 v1.2</title>
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-logo">⚡</div>
+      <div class="brand-text">
+        <h1>전기 설비 관리 시스템</h1>
+        <div class="brand-sub">ELECTRICAL FACILITY MANAGEMENT <span class="ver">v1.2</span></div>
+      </div>
+    </div>
+    <div class="search-box">
+      <span class="search-ico">🔍</span>
+      <input id="globalSearch" type="search" autocomplete="off" placeholder="설비 · 부품 · 유지보수 이력 통합 검색">
+      <button id="searchClear" class="search-clear hidden" type="button" title="검색어 지우기">✕</button>
+    </div>
+    <div class="top-actions">
+      <button id="lanBadge" class="pill pill-lan" type="button" title="동료 PC 접속 주소 (클릭하면 복사)">
+        <span>🌐</span><span class="pill-label">동료 접속</span><span id="lanUrl" class="mono">확인 중…</span>
+      </button>
+      <button id="workerChip" class="pill pill-worker" type="button" title="내 작업자 이름 설정">
+        <span>👷</span><span id="workerName">작업자 미설정</span>
+      </button>
+      <button id="backupBtn" class="pill pill-backup" type="button" title="자동 보조 백업 설정">
+        <span class="bk-dot"></span>💾 <span id="backupBadgeText">백업 설정</span>
+      </button>
+      <button id="lockBtn" class="pill pill-lock lk-ok" type="button" title="편집 비밀번호 잠금">
+        <span id="lockIcon">🔓</span><span id="lockBadgeText">편집 허용</span>
+      </button>
+      <div class="menu-wrap">
+        <button id="exportBtn" class="btn" type="button">📊 내보내기 ▾</button>
+        <div id="exportMenu" class="dropdown hidden">
+          <a href="/api/export/csv?type=equipment" download>📄 설비 목록 (Excel CSV)</a>
+          <a href="/api/export/csv?type=parts" download>📄 부품 재고 (Excel CSV)</a>
+          <a href="/api/export/csv?type=logs" download>📄 유지보수 이력 (Excel CSV)</a>
+          <hr>
+          <a href="/api/backup?format=db" download>💾 DB 백업 다운로드 (.db)</a>
+          <a href="/api/backup?format=json" download>🧾 JSON 백업 다운로드 (.json)</a>
+        </div>
+      </div>
+      <button id="importBtn" class="btn btn-import" type="button" title="CSV 파일·사내 AI 변환 결과를 한꺼번에 등록">📥 일괄 가져오기 (AI·엑셀)</button>
+      <button id="catMgrBtn" class="btn" type="button" title="설비 분류(구분) 추가·삭제">🏷️ 설비 분류</button>
+      <button id="addEquipBtn" class="btn btn-primary" type="button">➕ 설비 추가</button>
+      <button id="clearSampleBtn" class="btn btn-ghost-danger" type="button">🧹 샘플 비우기</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="stats">
+    <button class="stat-card" id="cardTotal" type="button" data-stat="total">
+      <div class="stat-top"><span class="stat-ico blue">🏭</span><span class="stat-label">총 설비 수</span></div>
+      <div class="stat-value" id="statTotal">-</div>
+      <div class="stat-sub" id="statTotalSub">불러오는 중…</div>
+    </button>
+    <button class="stat-card" id="cardAlert" type="button" data-stat="alert">
+      <div class="stat-top"><span class="stat-ico red">⚠️</span><span class="stat-label">점검 필요 / 이상</span></div>
+      <div class="stat-value" id="statAlert">-</div>
+      <div class="stat-sub" id="statAlertSub">불러오는 중…</div>
+    </button>
+    <button class="stat-card" id="cardLow" type="button" data-stat="low">
+      <div class="stat-top"><span class="stat-ico amber">🔩</span><span class="stat-label">부품 재고 부족</span></div>
+      <div class="stat-value" id="statLow">-</div>
+      <div class="stat-sub" id="statLowSub">불러오는 중…</div>
+    </button>
+    <button class="stat-card" id="cardLogs" type="button" data-stat="logs">
+      <div class="stat-top"><span class="stat-ico green">🛠</span><span class="stat-label">최근 유지보수</span></div>
+      <div class="stat-value" id="statLogs">-</div>
+      <div class="stat-sub" id="statLogsSub">불러오는 중…</div>
+    </button>
+  </section>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" type="button" data-view="equipment">🌳 설비 트리 <span class="tab-count" id="tabCountEquip">0</span></button>
+    <button class="tab" type="button" data-view="parts">🔩 부속 부품·재고 <span class="tab-count" id="tabCountParts">0</span></button>
+    <button class="tab" type="button" data-view="logs">🛠 유지보수 이력 <span class="tab-count" id="tabCountLogs">0</span></button>
+    <span class="tabs-note" id="tabsNote">30초마다 자동 새로고침</span>
+  </nav>
+
+  <!-- ================= 설비 트리 ================= -->
+  <section id="view-equipment" class="view">
+    <div class="split">
+      <div class="panel list-panel">
+        <div class="panel-head">
+          <div class="panel-title">설비 계층 구조 <span class="panel-sub" id="equipCountLabel"></span></div>
+          <div class="filters">
+            <select id="fCat" class="select" title="구분 필터"></select>
+            <select id="fStatus" class="select" title="상태 필터"></select>
+            <span class="tree-tools">
+              <button id="expandAllBtn" class="btn btn-sm" type="button" title="모든 하위 설비 펼치기">⊞ 모두 펼치기</button>
+              <button id="collapseAllBtn" class="btn btn-sm" type="button" title="모든 하위 설비 접기">⊟ 모두 접기</button>
+            </span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="grid tree-table">
+            <thead>
+              <tr>
+                <th>설비명</th><th>코드</th><th>구분</th><th>상태</th><th>전압</th><th>정격전류</th><th>용량</th><th>최근 점검일</th><th>차기 점검일</th>
+              </tr>
+            </thead>
+            <tbody id="equipTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <aside class="panel detail-panel" id="detailPanel"></aside>
+    </div>
+    <div id="drawerBackdrop" class="drawer-backdrop"></div>
+  </section>
+
+  <!-- ================= 부품·재고 ================= -->
+  <section id="view-parts" class="view hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">부속 부품 · 재고 <span class="panel-sub" id="partsCountLabel"></span></div>
+        <div class="filters">
+          <select id="fPartEquip" class="select" title="연결 설비 필터"></select>
+          <label class="chk"><input type="checkbox" id="fPartLow"> 부족한 품목만</label>
+          <button id="addPartBtn" class="btn btn-primary btn-sm" type="button">➕ 부품 추가</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>부품명</th><th>구분</th><th>규격</th><th>연결 설비</th><th>설치</th><th>재고</th><th>최소</th><th>보관 위치</th><th>관리</th>
+            </tr>
+          </thead>
+          <tbody id="partsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 유지보수 이력 ================= -->
+  <section id="view-logs" class="view hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">유지보수 이력 <span class="panel-sub" id="logsCountLabel"></span></div>
+        <div class="filters">
+          <select id="fLogEquip" class="select" title="설비 필터"></select>
+          <select id="fLogType" class="select" title="작업 구분 필터"></select>
+          <button id="addLogBtn" class="btn btn-primary btn-sm" type="button">➕ 유지보수 기록</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th>작업일</th><th>구분</th><th>설비</th><th>작업자</th><th>작업 내용</th><th>사용 부품</th><th>수량</th><th>관리</th>
+            </tr>
+          </thead>
+          <tbody id="logsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <div class="page-foot">⚡ 전기 설비 관리 시스템 v1.2 · 사내 네트워크 전용 · 모든 자료는 서버 PC의 <span class="mono">data/facility.db</span> 에 저장됩니다.</div>
+</main>
+
+<!-- ================= 모달 ================= -->
+<div class="modal-overlay hidden" id="modalOverlay">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <h2 id="modalTitle"></h2>
+      <button class="modal-close" id="modalClose" type="button" title="닫기">✕</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<div id="toastBox"></div>
+<noscript><p style="padding:30px; text-align:center;">이 프로그램을 사용하려면 브라우저에서 JavaScript를 허용해 주세요.</p></noscript>
+
+<!-- 도메인별 JS 모듈 (의존 순서대로 로드) -->
+<script src="/static/js/state.js"></script>
+<script src="/static/js/api.js"></script>
+<script src="/static/js/equipment.js"></script>
+<script src="/static/js/parts.js"></script>
+<script src="/static/js/logs.js"></script>
+<script src="/static/js/import_csv.js"></script>
+<script src="/static/js/settings_auth.js"></script>
+<script src="/static/js/app.js"></script>
+</body>
+</html>
