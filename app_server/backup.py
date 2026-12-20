@@ -23,12 +23,15 @@ from datetime import datetime
 from .common import (
     ApiError,
     clean_str,
+    default_equipment_fields,
     now_str,
     parse_bool,
     parse_float,
     parse_int,
     sanitize_categories,
+    sanitize_equipment_fields,
     validate_category_list,
+    validate_equipment_fields,
 )
 from .config import (
     BACKUP_FILE_RE,
@@ -73,6 +76,7 @@ class BackupManager:
             "edit_password_salt": "",
             "edit_password_hash": "",
             "categories": list(DEFAULT_CATEGORIES),
+            "equipment_fields": default_equipment_fields(),
         }
 
     def _load(self):
@@ -89,6 +93,7 @@ class BackupManager:
                     merged["last_backup"] = None
                 cats = sanitize_categories(data.get("categories"))
                 merged["categories"] = cats if cats else list(DEFAULT_CATEGORIES)
+                merged["equipment_fields"] = sanitize_equipment_fields(data.get("equipment_fields"))
                 self.settings = merged
         except FileNotFoundError:
             self._save_locked()
@@ -137,6 +142,18 @@ class BackupManager:
                 self._save_locked()
             return added
 
+    # ---- 설비 항목(필드) 설정 (v1.3) ----
+    def equipment_fields(self):
+        with self.lock:
+            return sanitize_equipment_fields(self.settings.get("equipment_fields"))
+
+    def set_equipment_fields(self, cfg):
+        """검증된 항목 설정으로 교체하고 설정 파일에 저장한다."""
+        with self.lock:
+            self.settings["equipment_fields"] = sanitize_equipment_fields(cfg)
+            self._save_locked()
+            return self.equipment_fields()
+
     def _category_usage(self):
         try:
             rows = self.db.query_all(
@@ -162,6 +179,7 @@ class BackupManager:
                 "edit_lock_enabled": bool((s.get("edit_password_hash") or "").strip()),
                 "categories": cats,
                 "custom_categories": [c for c in cats if c not in DEFAULT_CATEGORIES],
+                "equipment_fields": self.equipment_fields(),
             }
 
     def edit_lock_enabled(self):
@@ -200,6 +218,12 @@ class BackupManager:
             else:
                 new_cats = self.categories()
 
+            # ---- 설비 항목(필드) 설정 (PUT /api/settings 로도 변경 가능, v1.3) ----
+            if "equipment_fields" in data:
+                new_fields = validate_equipment_fields(data.get("equipment_fields"), current=self.equipment_fields())
+            else:
+                new_fields = self.equipment_fields()
+
             # ---- 편집 비밀번호 잠금 (v1.1) ----
             new_salt = current.get("edit_password_salt") or ""
             new_hash = (current.get("edit_password_hash") or "").strip()
@@ -234,6 +258,7 @@ class BackupManager:
             self.settings["edit_password_salt"] = new_salt
             self.settings["edit_password_hash"] = new_hash
             self.settings["categories"] = new_cats
+            self.settings["equipment_fields"] = new_fields
             self._save_locked()
             if bdir and (changed_dir or self._last_attempt_mono is None):
                 # 새 폴더가 설정되면 곧바로 첫 백업을 예약

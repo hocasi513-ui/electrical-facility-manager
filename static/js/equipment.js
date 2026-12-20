@@ -37,21 +37,53 @@
   }
 
   /* ---------------- 설비 트리 ---------------- */
-  function equipRowHtml(e, depth, hasKids, expanded, dim) {
-    var ni = EFM.inspectionInfo(e.next_inspection);
-    return '<tr class="equip-row' + (state.selectedId === e.id ? ' selected' : '') + (dim ? ' dim' : '') + '" data-id="' + e.id + '">' +
+  /* v1.3 — 현재 표시 중인 기본 항목 + 사용자 항목으로 트리 열을 동적으로 만든다 */
+  function treeColumns() {
+    var cols = [
+      { key: 'name', label: '설비명', cell: 'name' },
+      { key: 'code', label: '코드', cell: 'code' },
+      { key: 'category', label: '구분', cell: 'category' },
+      { key: 'status', label: '상태', cell: 'status' }
+    ];
+    var byKey = {};
+    EFM.builtinFields().forEach(function (f) { byKey[f.key] = f; });
+    EFM.TREE_BUILTIN_ORDER.forEach(function (key) {
+      var f = byKey[key];
+      if (!f || f.visible === false) return;
+      cols.push({ key: key, label: f.label, cell: 'builtin' });
+    });
+    EFM.visibleCustomFields().forEach(function (f) {
+      cols.push({ key: 'cf::' + f.key, label: f.label, cell: 'custom', cfield: f });
+    });
+    return cols;
+  }
+
+  function renderTreeHead(cols) {
+    var head = $('#equipTableHead');
+    if (!head) return;
+    head.innerHTML = cols.map(function (c) { return '<th>' + esc(c.label) + '</th>'; }).join('');
+  }
+
+  function equipRowHtml(e, depth, hasKids, expanded, dim, cols) {
+    var nextVisible = EFM.builtinVisible('next_inspection');
+    var ni = nextVisible ? EFM.inspectionInfo(e.next_inspection) : { cls: '', text: '-' };
+    var cells = [
       '<td><div class="tree-cell" style="padding-left:' + (depth * 22) + 'px">' +
         (hasKids ? '<button type="button" class="tree-toggle" data-toggle="' + e.id + '" title="' + (expanded ? '접기' : '펼치기') + '">' + (expanded ? '▾' : '▸') + '</button>' : '<span class="tree-leaf"></span>') +
-        '<span class="equip-name">' + esc(e.name) + '</span></div></td>' +
-      '<td class="mono">' + (esc(e.code) || '-') + '</td>' +
-      '<td>' + esc(e.category) + '</td>' +
-      '<td>' + EFM.statusBadge(e.status) + '</td>' +
-      '<td class="mono">' + (esc(e.voltage) || '-') + '</td>' +
-      '<td class="mono">' + (esc(e.current_rating) || '-') + '</td>' +
-      '<td class="mono">' + (esc(e.capacity) || '-') + '</td>' +
-      '<td class="mono">' + (esc(e.last_inspected) || '-') + '</td>' +
-      '<td class="mono ' + ni.cls + '">' + ni.text + '</td>' +
-    '</tr>';
+        '<span class="equip-name">' + esc(e.name) + '</span></div></td>'
+    ];
+    for (var i = 1; i < cols.length; i++) {
+      var c = cols[i];
+      if (c.cell === 'code') cells.push('<td class="mono">' + (esc(e.code) || '-') + '</td>');
+      else if (c.cell === 'category') cells.push('<td>' + esc(e.category) + '</td>');
+      else if (c.cell === 'status') cells.push('<td>' + EFM.statusBadge(e.status) + '</td>');
+      else if (c.key === 'next_inspection') cells.push('<td class="mono ' + ni.cls + '">' + ni.text + '</td>');
+      else if (c.key === 'last_inspected') cells.push('<td class="mono">' + (esc(e.last_inspected) || '-') + '</td>');
+      else if (c.cell === 'custom') cells.push('<td>' + (esc((e.custom_fields || {})[c.cfield.key]) || '-') + '</td>');
+      else cells.push('<td class="mono">' + (esc(e[c.key]) || '-') + '</td>');
+    }
+    return '<tr class="equip-row' + (state.selectedId === e.id ? ' selected' : '') + (dim ? ' dim' : '') + '" data-id="' + e.id + '">' +
+      cells.join('') + '</tr>';
   }
 
   function parentIdSet() {
@@ -64,6 +96,9 @@
 
   function renderTree() {
     var tbody = $('#equipTableBody');
+    var cols = treeColumns();
+    renderTreeHead(cols);
+    var colCount = cols.length;
     var all = state.equipment;
     var byId = new Map(all.map(function (e) { return [e.id, e]; }));
     var byParent = new Map();
@@ -95,7 +130,7 @@
         var kids = byParent.get(e.id) || [];
         var hasKids = kids.length > 0;
         var expanded = hasKids && state.expanded.has(e.id);
-        rows.push(equipRowHtml(e, depth, hasKids, expanded, filtering && !matched.has(e.id)));
+        rows.push(equipRowHtml(e, depth, hasKids, expanded, filtering && !matched.has(e.id), cols));
         if (expanded) walk(e.id, depth + 1);
       });
     }
@@ -103,9 +138,9 @@
 
     if (!rows.length) {
       if (!all.length) {
-        tbody.innerHTML = EFM.emptyRow(9, '<div class="empty-msg"><div class="empty-ico">⚡</div>등록된 설비가 없습니다.<br><span class="muted">새 설비를 추가하거나, 샘플 데이터로 먼저 사용해 보세요.</span><div class="empty-actions"><button type="button" class="btn btn-primary btn-sm" data-add-equip>➕ 설비 추가</button><button type="button" class="btn btn-sm" data-load-sample>샘플 데이터 넣기</button></div></div>');
+        tbody.innerHTML = EFM.emptyRow(colCount, '<div class="empty-msg"><div class="empty-ico">⚡</div>등록된 설비가 없습니다.<br><span class="muted">새 설비를 추가하거나, 샘플 데이터로 먼저 사용해 보세요.</span><div class="empty-actions"><button type="button" class="btn btn-primary btn-sm" data-add-equip>➕ 설비 추가</button><button type="button" class="btn btn-sm" data-load-sample>샘플 데이터 넣기</button></div></div>');
       } else {
-        tbody.innerHTML = EFM.emptyRow(9, '<div class="empty-msg">조건에 맞는 설비가 없습니다.<div class="empty-actions"><button type="button" class="btn btn-sm" data-reset-filters>필터 초기화</button></div></div>');
+        tbody.innerHTML = EFM.emptyRow(colCount, '<div class="empty-msg">조건에 맞는 설비가 없습니다.<div class="empty-actions"><button type="button" class="btn btn-sm" data-reset-filters>필터 초기화</button></div></div>');
       }
     } else {
       tbody.innerHTML = rows.join('');
@@ -162,9 +197,10 @@
     var parts = state.parts.filter(function (p) { return p.equipment_id === e.id; });
     var logs = state.logs.filter(function (l) { return l.equipment_id === e.id; });
     var kids = state.equipment.filter(function (x) { return x.parent_id === e.id; });
-    var ni = EFM.inspectionInfo(e.next_inspection);
+    var nextVisible = EFM.builtinVisible('next_inspection');
+    var ni = nextVisible ? EFM.inspectionInfo(e.next_inspection) : { cls: '', text: '-' };
     var alertHtml = '';
-    var d = EFM.daysFromToday(e.next_inspection);
+    var d = nextVisible ? EFM.daysFromToday(e.next_inspection) : null;
     if (e.status === '고장') alertHtml = '<div class="detail-alert bad">🚨 고장 상태 — 수리를 기록하고 상태를 갱신하세요.</div>';
     else if (e.status === '점검필요') alertHtml = '<div class="detail-alert' + (d != null && d <= 0 ? ' bad' : '') + '">⚠️ 점검 필요' + (d != null && d < 0 ? ' · 점검 기한 ' + (-d) + '일 경과' : (d === 0 ? ' · 오늘이 점검 기한' : '')) + '</div>';
     else if (d != null && d < 0) alertHtml = '<div class="detail-alert">⚠️ 점검 기한이 ' + (-d) + '일 지났습니다.</div>';
@@ -173,6 +209,28 @@
     var parentHtml = (e.parent_id != null && e.parent_name)
       ? '<button type="button" class="link-btn" data-action="goto-equip" data-id="' + e.parent_id + '">' + esc(e.parent_name) + '</button>'
       : '<span class="muted">최상위</span>';
+
+    /* v1.3 — 표시(visible) 중인 기본 항목 + 사용자 항목만 기본 정보에 표시 */
+    var infoCells = '<div><dt>상위 설비</dt><dd>' + parentHtml + '</dd></div>' +
+      '<div><dt>하위 설비</dt><dd>' + kids.length + '개</dd></div>';
+    EFM.visibleBuiltinFields().forEach(function (f) {
+      if (f.key === 'notes') return;
+      var dd;
+      if (f.key === 'next_inspection') dd = '<dd class="mono ' + ni.cls + '">' + ni.text + '</dd>';
+      else if (f.key === 'last_inspected') dd = '<dd class="mono">' + (esc(e.last_inspected) || '-') + '</dd>';
+      else if (f.key === 'voltage' || f.key === 'capacity' || f.key === 'current_rating') dd = '<dd class="mono">' + (esc(e[f.key]) || '-') + '</dd>';
+      else dd = '<dd>' + (esc(e[f.key]) || '-') + '</dd>';
+      infoCells += '<div><dt>' + esc(f.label) + '</dt>' + dd + '</div>';
+    });
+    var customVals = e.custom_fields || {};
+    EFM.visibleCustomFields().forEach(function (f) {
+      var v = customVals[f.key];
+      var cls = (f.type === 'number' || f.type === 'date') ? 'mono' : '';
+      infoCells += '<div><dt>' + esc(f.label) + '</dt><dd class="' + cls + '">' + (esc(v) || '-') + '</dd></div>';
+    });
+    var notesHtml = (EFM.builtinVisible('notes') && e.notes)
+      ? '<div class="notes-box"><span>' + esc(EFM.builtinLabel('notes', '비고')) + '</span><p>' + esc(e.notes) + '</p></div>'
+      : '';
 
     var partsHtml = parts.length ? parts.map(function (p) {
       return '<div class="mini-item"><div><div class="mini-name">' + esc(p.name) + '</div><div class="mini-sub">' + (esc(p.spec) || '규격 없음') + ' · 설치 ' + p.installed_qty + '개</div></div>' +
@@ -200,16 +258,7 @@
           '<button type="button" class="btn btn-sm btn-danger" data-action="delete-equip">🗑 삭제</button>' +
         '</div>' + alertHtml +
       '</div>' +
-      '<div class="detail-section"><h3>기본 정보</h3><dl class="info-grid">' +
-        '<div><dt>상위 설비</dt><dd>' + parentHtml + '</dd></div>' +
-        '<div><dt>하위 설비</dt><dd>' + kids.length + '개</dd></div>' +
-        '<div><dt>설치 위치</dt><dd>' + (esc(e.location) || '-') + '</dd></div>' +
-        '<div><dt>전압</dt><dd>' + (esc(e.voltage) || '-') + '</dd></div>' +
-        '<div><dt>용량</dt><dd>' + (esc(e.capacity) || '-') + '</dd></div>' +
-        '<div><dt>정격전류</dt><dd>' + (esc(e.current_rating) || '-') + '</dd></div>' +
-        '<div><dt>최근 점검일</dt><dd class="mono">' + (esc(e.last_inspected) || '-') + '</dd></div>' +
-        '<div><dt>차기 점검일</dt><dd class="mono ' + ni.cls + '">' + ni.text + '</dd></div>' +
-      '</dl>' + (e.notes ? '<div class="notes-box"><span>비고</span><p>' + esc(e.notes) + '</p></div>' : '') + '</div>' +
+      '<div class="detail-section"><h3>기본 정보</h3><dl class="info-grid">' + infoCells + '</dl>' + notesHtml + '</div>' +
       '<div class="detail-section"><h3>부속 부품 <span class="muted">' + parts.length + '</span></h3>' + partsHtml + '</div>' +
       '<div class="detail-section"><h3>유지보수 이력 <span class="muted">' + logs.length + '</span></h3>' + logsHtml + '</div>';
   }
@@ -348,8 +397,44 @@
     var e = id ? state.equipment.find(function (x) { return x.id === id; }) : null;
     var p = preset || {};
     function get(k, def) {
+      if (p && Object.prototype.hasOwnProperty.call(p, k)) return p[k] == null ? '' : p[k];
       if (e) return e[k] == null ? '' : e[k];
       return p[k] != null ? p[k] : (def != null ? def : '');
+    }
+    /* v1.3 — 설비 항목 설정 동적 반영 도우미 */
+    var cfValues = (p && p.custom_fields && typeof p.custom_fields === 'object') ? p.custom_fields : ((e && e.custom_fields) || {});
+    function cfVal(k) { return cfValues[k] == null ? '' : cfValues[k]; }
+    var bMap = {};
+    EFM.builtinFields().forEach(function (f) { bMap[f.key] = f; });
+    function bVis(k) { var f = bMap[k]; return !f || f.visible !== false; }
+    function bLabel(k, def) { var f = bMap[k]; return (f && f.label) || def || k; }
+    function builtinFieldHtml(key) {
+      if (!bVis(key)) return '';
+      if (key === 'location') return '<div class="field full"><label for="eqLoc">' + esc(bLabel('location', '설치 위치')) + '</label><input id="eqLoc" type="text" maxlength="200" placeholder="예) 본관 지하 1층 전기실" value="' + esc(get('location')) + '"></div>';
+      if (key === 'voltage') return '<div class="field"><label for="eqVolt">' + esc(bLabel('voltage', '전압')) + '</label><input id="eqVolt" type="text" maxlength="60" placeholder="예) 380/220 V" value="' + esc(get('voltage')) + '"></div>';
+      if (key === 'capacity') return '<div class="field"><label for="eqCap">' + esc(bLabel('capacity', '용량')) + '</label><input id="eqCap" type="text" maxlength="60" placeholder="예) 1,000 kVA" value="' + esc(get('capacity')) + '"></div>';
+      if (key === 'current_rating') return '<div class="field"><label for="eqCur">' + esc(bLabel('current_rating', '정격전류')) + '</label><input id="eqCur" type="text" maxlength="60" placeholder="예) 1,200 A" value="' + esc(get('current_rating')) + '"></div>';
+      if (key === 'last_inspected') return '<div class="field"><label for="eqLast">' + esc(bLabel('last_inspected', '최근 점검일')) + '</label><input id="eqLast" type="date" value="' + esc(get('last_inspected')) + '"></div>';
+      if (key === 'next_inspection') return '<div class="field"><label for="eqNext">' + esc(bLabel('next_inspection', '차기 점검일')) + '</label><input id="eqNext" type="date" value="' + esc(get('next_inspection')) + '"></div>';
+      if (key === 'notes') return '<div class="field full"><label for="eqNotes">' + esc(bLabel('notes', '비고')) + '</label><textarea id="eqNotes" rows="3" maxlength="2000" placeholder="설비 상태, 특이사항, 이력 메모">' + esc(get('notes')) + '</textarea></div>';
+      return '';
+    }
+    function customFieldHtml(f) {
+      var fid = 'eqCf_' + f.key;
+      var v = cfVal(f.key);
+      var inputHtml;
+      if (f.type === 'select') {
+        var opts = (f.options || []).slice();
+        if (v !== '' && opts.indexOf(v) === -1) opts.push(v);
+        inputHtml = '<select id="' + fid + '" data-custom-field="' + esc(f.key) + '"><option value="">— 선택 —</option>' + opts.map(function (o) { return '<option value="' + esc(o) + '"' + (String(o) === String(v) ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join('') + '</select>';
+      } else if (f.type === 'number') {
+        inputHtml = '<input id="' + fid + '" type="number" step="any" data-custom-field="' + esc(f.key) + '" placeholder="숫자" value="' + esc(v) + '">';
+      } else if (f.type === 'date') {
+        inputHtml = '<input id="' + fid + '" type="date" data-custom-field="' + esc(f.key) + '" value="' + esc(v) + '">';
+      } else {
+        inputHtml = '<input id="' + fid + '" type="text" maxlength="500" data-custom-field="' + esc(f.key) + '" placeholder="' + esc(f.label) + '" value="' + esc(v) + '">';
+      }
+      return '<div class="field"><label for="' + fid + '">' + esc(f.label) + '</label>' + inputHtml + '</div>';
     }
     var excluded = e ? new Set([e.id].concat(Array.from(EFM.descendantIds(e.id)))) : new Set();
 
@@ -372,32 +457,32 @@
       return '<option value="' + s + '"' + (s === curStatus ? ' selected' : '') + '>' + s + '</option>';
     }).join('');
 
+    var gridHtml =
+      '<div class="eq-field-tools"><button type="button" class="btn btn-sm" id="eqFieldCfgBtn" title="표시할 항목 켜기/끄기 · 새 항목 추가">📋 항목 설정</button><span class="muted">표시할 항목을 켜고 끄거나 새 항목을 추가합니다</span></div>' +
+      '<div class="form-grid">' +
+        '<div class="field"><label for="eqName">설비명 <span class="req">*</span></label><input id="eqName" type="text" maxlength="120" placeholder="예) 변압기 TR-04" value="' + esc(get('name')) + '"></div>' +
+        '<div class="field"><label for="eqCode">설비 코드</label><input id="eqCode" type="text" maxlength="60" placeholder="예) TR-04" value="' + esc(get('code')) + '"></div>' +
+        '<div class="field"><label for="eqCat">구분 <span class="req">*</span></label>' +
+          '<div class="cat-pick-row"><select id="eqCat">' + catOptionsHtml(cats, curCat) + '</select>' +
+          '<button type="button" class="btn btn-sm" id="eqAddCatBtn" title="새 설비 분류를 여기서 바로 추가">＋ 분류</button></div>' +
+          '<div class="cat-quick hidden" id="eqCatQuick">' +
+            '<input id="eqNewCat" type="text" maxlength="40" placeholder="새 분류 이름 (예: 축전지반)">' +
+            '<button type="button" class="btn btn-sm btn-primary" id="eqNewCatSave">추가</button>' +
+            '<button type="button" class="btn btn-sm" id="eqNewCatCancel">취소</button>' +
+          '</div>' +
+          '<div class="field-error hidden" id="eqCatError"></div>' +
+        '</div>' +
+        '<div class="field"><label for="eqParent">상위 설비</label><select id="eqParent">' + parentOptions + '</select></div>';
+    ['location', 'voltage', 'capacity', 'current_rating'].forEach(function (k) { gridHtml += builtinFieldHtml(k); });
+    gridHtml += '<div class="field"><label for="eqStatus">상태</label><select id="eqStatus">' + statusOptions + '</select></div>';
+    ['last_inspected', 'next_inspection'].forEach(function (k) { gridHtml += builtinFieldHtml(k); });
+    EFM.visibleCustomFields().forEach(function (f) { gridHtml += customFieldHtml(f); });
+    gridHtml += builtinFieldHtml('notes') + '</div>';
+
     EFM.openModal(id ? '설비 수정' : '설비 추가',
       '<form id="modalForm" novalidate autocomplete="off">' +
         '<div class="form-error hidden" id="formError"></div>' +
-        '<div class="form-grid">' +
-          '<div class="field"><label for="eqName">설비명 <span class="req">*</span></label><input id="eqName" type="text" maxlength="120" placeholder="예) 변압기 TR-04" value="' + esc(get('name')) + '"></div>' +
-          '<div class="field"><label for="eqCode">설비 코드</label><input id="eqCode" type="text" maxlength="60" placeholder="예) TR-04" value="' + esc(get('code')) + '"></div>' +
-          '<div class="field"><label for="eqCat">구분 <span class="req">*</span></label>' +
-            '<div class="cat-pick-row"><select id="eqCat">' + catOptionsHtml(cats, curCat) + '</select>' +
-            '<button type="button" class="btn btn-sm" id="eqAddCatBtn" title="새 설비 분류를 여기서 바로 추가">＋ 분류</button></div>' +
-            '<div class="cat-quick hidden" id="eqCatQuick">' +
-              '<input id="eqNewCat" type="text" maxlength="40" placeholder="새 분류 이름 (예: 축전지반)">' +
-              '<button type="button" class="btn btn-sm btn-primary" id="eqNewCatSave">추가</button>' +
-              '<button type="button" class="btn btn-sm" id="eqNewCatCancel">취소</button>' +
-            '</div>' +
-            '<div class="field-error hidden" id="eqCatError"></div>' +
-          '</div>' +
-          '<div class="field"><label for="eqParent">상위 설비</label><select id="eqParent">' + parentOptions + '</select></div>' +
-          '<div class="field full"><label for="eqLoc">설치 위치</label><input id="eqLoc" type="text" maxlength="200" placeholder="예) 본관 지하 1층 전기실" value="' + esc(get('location')) + '"></div>' +
-          '<div class="field"><label for="eqVolt">전압</label><input id="eqVolt" type="text" maxlength="60" placeholder="예) 380/220 V" value="' + esc(get('voltage')) + '"></div>' +
-          '<div class="field"><label for="eqCap">용량</label><input id="eqCap" type="text" maxlength="60" placeholder="예) 1,000 kVA" value="' + esc(get('capacity')) + '"></div>' +
-          '<div class="field"><label for="eqCur">정격전류</label><input id="eqCur" type="text" maxlength="60" placeholder="예) 1,200 A" value="' + esc(get('current_rating')) + '"></div>' +
-          '<div class="field"><label for="eqStatus">상태</label><select id="eqStatus">' + statusOptions + '</select></div>' +
-          '<div class="field"><label for="eqLast">최근 점검일</label><input id="eqLast" type="date" value="' + esc(get('last_inspected')) + '"></div>' +
-          '<div class="field"><label for="eqNext">차기 점검일</label><input id="eqNext" type="date" value="' + esc(get('next_inspection')) + '"></div>' +
-          '<div class="field full"><label for="eqNotes">비고</label><textarea id="eqNotes" rows="3" maxlength="2000" placeholder="설비 상태, 특이사항, 이력 메모">' + esc(get('notes')) + '</textarea></div>' +
-        '</div>' +
+        gridHtml +
         '<div class="modal-actions"><button type="button" class="btn" data-close>취소</button><button type="submit" class="btn btn-primary" id="modalSubmit">' + (id ? '수정 저장' : '설비 추가') + '</button></div>' +
       '</form>', { wide: true });
 
@@ -441,19 +526,39 @@
       if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); saveNewCategory(); }
     });
 
+    function collectFormValues() {
+      var body = {
+        name: $('#eqName') ? $('#eqName').value.trim() : '',
+        code: $('#eqCode') ? $('#eqCode').value.trim() : '',
+        category: $('#eqCat') ? $('#eqCat').value : '',
+        parent_id: ($('#eqParent') && $('#eqParent').value) ? Number($('#eqParent').value) : null,
+        status: $('#eqStatus') ? $('#eqStatus').value : '정상'
+      };
+      function take(fid, key) { var el = $('#' + fid); if (el) body[key] = el.value.trim(); }
+      take('eqLoc', 'location'); take('eqVolt', 'voltage'); take('eqCap', 'capacity'); take('eqCur', 'current_rating');
+      take('eqLast', 'last_inspected'); take('eqNext', 'next_inspection'); take('eqNotes', 'notes');
+      var custom = {};
+      EFM.visibleCustomFields().forEach(function (f) {
+        var el = document.getElementById('eqCf_' + f.key);
+        if (el) custom[f.key] = el.value.trim();
+      });
+      body.custom_fields = custom;
+      return body;
+    }
+
+    /* v1.3 — 설비 모달 안의 [📋 항목 설정] 바로 가기 (항목 설정 후 입력값 유지한 채 돌아옴) */
+    var fieldCfgBtn = $('#eqFieldCfgBtn');
+    if (fieldCfgBtn) fieldCfgBtn.addEventListener('click', function () {
+      var draft = collectFormValues();
+      EFM.openFieldModal({ onClose: function () { openEquipModal(id, draft); } });
+    });
+
     $('#modalForm').addEventListener('submit', function (ev) {
       ev.preventDefault();
       EFM.setFormError('');
       var name = $('#eqName').value.trim();
       if (!name) { EFM.setFormError('설비명을 입력하세요.'); $('#eqName').focus(); return; }
-      var body = {
-        name: name, code: $('#eqCode').value.trim(), category: $('#eqCat').value,
-        parent_id: $('#eqParent').value ? Number($('#eqParent').value) : null,
-        location: $('#eqLoc').value.trim(), voltage: $('#eqVolt').value.trim(),
-        capacity: $('#eqCap').value.trim(), current_rating: $('#eqCur').value.trim(),
-        status: $('#eqStatus').value, last_inspected: $('#eqLast').value, next_inspection: $('#eqNext').value,
-        notes: $('#eqNotes').value.trim()
-      };
+      var body = collectFormValues();
       var btn = $('#modalSubmit'); btn.disabled = true;
       var req = id ? api('/api/equipment/' + id, { method: 'PUT', body: body }) : api('/api/equipment', { method: 'POST', body: body });
       req.then(function (saved) {
@@ -488,6 +593,218 @@
     });
   }
 
+  /* ---------------- 설비 항목 설정 (v1.3) ---------------- */
+  var fieldModalState = { editingKey: null, deletingKey: null };
+
+  function fieldsPayload(info) {
+    var builtin = {};
+    (info.builtin_fields || []).forEach(function (f) {
+      builtin[f.key] = { visible: f.visible !== false, label: f.label };
+    });
+    var custom = (info.custom_fields || []).map(function (f) {
+      return { key: f.key, label: f.label, type: f.type, options: (f.options || []).slice(), visible: f.visible !== false };
+    });
+    return { builtin: builtin, custom: custom };
+  }
+
+  function renderFieldModal(opts) {
+    var info = EFM.getFieldsInfo();
+    var builtinRows = (info.builtin_fields || []).map(function (f) {
+      var visible = f.visible !== false;
+      var editing = fieldModalState.editingKey === f.key;
+      var nameHtml = editing
+        ? '<span class="fld-edit"><input id="fieldRenameInput" class="fld-rename-input" type="text" maxlength="40" value="' + esc(f.label) + '"><button type="button" class="btn btn-sm btn-primary" data-field-rename-save="' + esc(f.key) + '">저장</button><button type="button" class="btn btn-sm" data-field-rename-cancel>취소</button></span>'
+        : '<span class="fld-name">' + esc(f.label) + '</span>';
+      return '<div class="fld-item">' +
+        '<span class="fld-ico">🏷️</span>' + nameHtml +
+        '<span class="fld-tag">기본</span>' +
+        '<span class="fld-actions">' +
+          (editing ? '' : '<button type="button" class="btn btn-sm" data-field-rename="' + esc(f.key) + '">✏️ 이름 수정</button>') +
+          '<button type="button" class="fld-toggle ' + (visible ? 'on' : 'off') + '" data-field-toggle="' + esc(f.key) + '" title="클릭하여 ' + (visible ? '숨김' : '표시') + '으로 전환" aria-pressed="' + (visible ? 'true' : 'false') + '"><span class="fld-knob"></span><span class="fld-toggle-text">' + (visible ? '표시' : '숨김') + '</span></button>' +
+        '</span></div>';
+    }).join('');
+
+    var customFields = info.custom_fields || [];
+    var customRows = customFields.map(function (f) {
+      var visible = f.visible !== false;
+      var editing = fieldModalState.editingKey === f.key;
+      var deleting = fieldModalState.deletingKey === f.key;
+      var nameHtml = editing
+        ? '<span class="fld-edit"><input id="fieldRenameInput" class="fld-rename-input" type="text" maxlength="40" value="' + esc(f.label) + '"><button type="button" class="btn btn-sm btn-primary" data-field-rename-save="' + esc(f.key) + '">저장</button><button type="button" class="btn btn-sm" data-field-rename-cancel>취소</button></span>'
+        : '<span class="fld-name">' + esc(f.label) + '</span>';
+      var actions;
+      if (editing) {
+        actions = '';
+      } else if (deleting) {
+        actions = '<span class="fld-confirm">삭제할까요? 설비에 입력된 값도 함께 지워집니다. <button type="button" class="btn btn-sm btn-danger-solid" data-field-delete-yes="' + esc(f.key) + '">삭제</button><button type="button" class="btn btn-sm" data-field-delete-no>취소</button></span>';
+      } else {
+        actions = '<button type="button" class="btn btn-sm" data-field-rename="' + esc(f.key) + '">✏️ 이름 수정</button>' +
+          '<button type="button" class="btn btn-sm btn-danger" data-field-delete="' + esc(f.key) + '">🗑 삭제</button>' +
+          '<button type="button" class="fld-toggle ' + (visible ? 'on' : 'off') + '" data-field-toggle="' + esc(f.key) + '" title="클릭하여 ' + (visible ? '숨김' : '표시') + '으로 전환" aria-pressed="' + (visible ? 'true' : 'false') + '"><span class="fld-knob"></span><span class="fld-toggle-text">' + (visible ? '표시' : '숨김') + '</span></button>';
+      }
+      return '<div class="fld-item custom">' +
+        '<span class="fld-ico">🧩</span>' + nameHtml +
+        '<span class="fld-tag custom">사용자</span>' +
+        '<span class="fld-type">' + esc(EFM.FIELD_TYPE_LABELS[f.type] || f.type) + '</span>' +
+        (f.type === 'select' && f.options && f.options.length ? '<span class="fld-opts muted">' + esc(f.options.join(', ')) + '</span>' : '') +
+        '<span class="fld-actions">' + actions + '</span></div>';
+    }).join('');
+
+    var body =
+      '<p class="modal-desc">설비에 표시할 <b>항목</b>을 켜고 끄거나, 회사에 맞는 <b>새 항목</b>(예: 제조사·설치연도·절연저항)을 추가합니다. 바꾼 내용은 <b>설비 추가·수정 모달, 설비 트리, 상세 패널, CSV 내보내기·양식, AI 변환 프롬프트</b>에 바로 반영됩니다.</p>' +
+      '<div class="form-error hidden" id="formError"></div>' +
+      '<div class="fld-section-title">기본 항목 <span class="muted">스위치를 한 번 누르면 표시 ↔ 숨김</span></div>' +
+      '<div class="fld-list" id="fieldBuiltinList">' + builtinRows + '</div>' +
+      '<div class="fld-section-title">사용자 항목 <span class="muted">이름 수정 · 삭제 가능</span></div>' +
+      (customRows ? '<div class="fld-list" id="fieldCustomList">' + customRows + '</div>' : '<div class="fld-empty" id="fieldCustomList">아직 추가한 사용자 항목이 없습니다. 아래에서 새 항목을 추가해 보세요.</div>') +
+      '<form id="fieldAddForm" novalidate autocomplete="off">' +
+        '<div class="fld-section-title">➕ 새 항목 추가</div>' +
+        '<div class="fld-add-grid">' +
+          '<div class="field"><label for="fieldNewLabel">항목 이름</label><input id="fieldNewLabel" type="text" maxlength="40" placeholder="예) 제조사, 설치연도, 절연저항"></div>' +
+          '<div class="field"><label for="fieldNewType">입력 형식</label><select id="fieldNewType"><option value="text">텍스트</option><option value="number">숫자</option><option value="date">날짜</option><option value="select">선택목록</option></select></div>' +
+          '<div class="field hidden" id="fieldNewOptionsWrap"><label for="fieldNewOptions">선택목록 값 (쉼표로 구분)</label><input id="fieldNewOptions" type="text" placeholder="예) 22.9kV, 380/220V, 110V"></div>' +
+          '<div class="field fld-add-btn"><button type="submit" class="btn btn-primary" id="fieldAddSubmit">➕ 항목 추가</button></div>' +
+        '</div>' +
+        '<div class="hint">현재 사용자 항목 <b id="fieldCustomCount">' + customFields.length + '</b>개 · 최대 30개 · 이름 40자 이하 · 기본 항목 이름은 사용할 수 없습니다.</div>' +
+      '</form>' +
+      '<div class="modal-actions"><button type="button" class="btn" id="fieldCloseBtn">닫기</button><button type="button" class="btn btn-primary" id="fieldDoneBtn">완료</button></div>';
+
+    EFM.openModal('📋 설비 항목 설정', body, { wide: true });
+
+    function closeFieldModal() {
+      EFM.closeModal();
+      if (opts && typeof opts.onClose === 'function') opts.onClose();
+    }
+    function rerender(res, msg) {
+      fieldModalState.editingKey = null;
+      fieldModalState.deletingKey = null;
+      if (res) EFM.applyFieldsInfo(res);
+      renderFieldModal(opts);
+      if (msg) toast(msg);
+      if (EFM.renderAll) EFM.renderAll();
+    }
+    function send(mutate, msg) {
+      if (!EFM.ensureEditable()) return;
+      var next = fieldsPayload(EFM.getFieldsInfo());
+      mutate(next);
+      api('/api/fields', { method: 'PUT', body: next }).then(function (res) {
+        rerender(res, msg);
+      }).catch(function (err) { toast(err.message, 'err'); });
+    }
+
+    var closeBtn = $('#fieldCloseBtn'), doneBtn = $('#fieldDoneBtn');
+    if (closeBtn) closeBtn.addEventListener('click', closeFieldModal);
+    if (doneBtn) doneBtn.addEventListener('click', closeFieldModal);
+
+    $$('#modalBody [data-field-toggle]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var key = b.getAttribute('data-field-toggle');
+        send(function (next) {
+          if (key.indexOf('cf_') === 0) {
+            next.custom.forEach(function (c) { if (c.key === key) c.visible = !c.visible; });
+          } else {
+            next.builtin[key].visible = !next.builtin[key].visible;
+          }
+        }, '항목 표시 설정이 저장되었습니다.');
+      });
+    });
+
+    $$('#modalBody [data-field-rename]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        fieldModalState.editingKey = b.getAttribute('data-field-rename');
+        fieldModalState.deletingKey = null;
+        renderFieldModal(opts);
+        try { var inp = $('#fieldRenameInput'); if (inp) { inp.focus(); inp.select(); } } catch (e) {}
+      });
+    });
+    $$('#modalBody [data-field-rename-cancel]').forEach(function (b) {
+      b.addEventListener('click', function () { fieldModalState.editingKey = null; renderFieldModal(opts); });
+    });
+    $$('#modalBody [data-field-rename-save]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var key = b.getAttribute('data-field-rename-save');
+        var inp = $('#fieldRenameInput');
+        var newLabel = inp ? inp.value.trim() : '';
+        if (!newLabel) { EFM.setFormError('항목 이름을 입력하세요.'); return; }
+        if (newLabel.length > 40) { EFM.setFormError('항목 이름은 40자 이하로 입력하세요.'); return; }
+        send(function (next) {
+          if (key.indexOf('cf_') === 0) next.custom.forEach(function (c) { if (c.key === key) c.label = newLabel; });
+          else next.builtin[key].label = newLabel;
+        }, "항목 이름이 '" + newLabel + "'(으)로 바뀌었습니다.");
+      });
+    });
+    var renameInput = $('#fieldRenameInput');
+    if (renameInput) renameInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault(); ev.stopPropagation();
+        var sb = $('#modalBody [data-field-rename-save]'); if (sb) sb.click();
+      } else if (ev.key === 'Escape') {
+        ev.stopPropagation(); fieldModalState.editingKey = null; renderFieldModal(opts);
+      }
+    });
+
+    $$('#modalBody [data-field-delete]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        fieldModalState.deletingKey = b.getAttribute('data-field-delete');
+        fieldModalState.editingKey = null;
+        renderFieldModal(opts);
+      });
+    });
+    $$('#modalBody [data-field-delete-no]').forEach(function (b) {
+      b.addEventListener('click', function () { fieldModalState.deletingKey = null; renderFieldModal(opts); });
+    });
+    $$('#modalBody [data-field-delete-yes]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var key = b.getAttribute('data-field-delete-yes');
+        send(function (next) { next.custom = next.custom.filter(function (c) { return c.key !== key; }); }, '사용자 항목이 삭제되었습니다.');
+      });
+    });
+
+    var typeSel = $('#fieldNewType');
+    if (typeSel) typeSel.addEventListener('change', function () {
+      var wrap = $('#fieldNewOptionsWrap');
+      if (wrap) wrap.classList.toggle('hidden', typeSel.value !== 'select');
+    });
+    var addForm = $('#fieldAddForm');
+    if (addForm) addForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      EFM.setFormError('');
+      var label = $('#fieldNewLabel').value.trim();
+      var type = $('#fieldNewType').value;
+      if (!label) { EFM.setFormError('항목 이름을 입력하세요.'); $('#fieldNewLabel').focus(); return; }
+      if (label.length > 40) { EFM.setFormError('항목 이름은 40자 이하로 입력하세요.'); return; }
+      var options = [];
+      if (type === 'select') {
+        options = $('#fieldNewOptions').value.split(',').map(function (s) { return s.trim(); }).filter(function (s, i, arr) { return s && arr.indexOf(s) === i; });
+        if (!options.length) { EFM.setFormError('선택목록은 쉼표로 구분해 1개 이상 입력하세요. 예) 22.9kV, 380/220V'); $('#fieldNewOptions').focus(); return; }
+      }
+      if (!EFM.ensureEditable()) return;
+      var addBtn = $('#fieldAddSubmit'); if (addBtn) addBtn.disabled = true;
+      var next = fieldsPayload(EFM.getFieldsInfo());
+      next.custom.push({ label: label, type: type, options: options, visible: true });
+      api('/api/fields', { method: 'PUT', body: next }).then(function (res) {
+        fieldModalState.editingKey = null; fieldModalState.deletingKey = null;
+        EFM.applyFieldsInfo(res);
+        renderFieldModal(opts);
+        toast("'" + label + "' 항목이 추가되었습니다.");
+        if (EFM.renderAll) EFM.renderAll();
+        try { var el = $('#fieldNewLabel'); if (el) el.focus(); } catch (e) {}
+      }).catch(function (err) {
+        if (addBtn) addBtn.disabled = false;
+        EFM.setFormError(err.message);
+      });
+    });
+  }
+
+  function openFieldModal(opts) {
+    opts = opts || {};
+    fieldModalState = { editingKey: null, deletingKey: null };
+    EFM.refreshFields().then(function (info) {
+      EFM.applyFieldsInfo(info);
+      renderFieldModal(opts);
+    }).catch(function (err) { toast(err.message, 'err'); });
+  }
+
   EFM.renderFilterOptions = renderFilterOptions;
   EFM.renderTree = renderTree;
   EFM.selectEquip = selectEquip;
@@ -500,4 +817,5 @@
   EFM.applyCategoryInfo = applyCategoryInfo;
   EFM.requestAddCategory = requestAddCategory;
   EFM.requestRemoveCategory = requestRemoveCategory;
+  EFM.openFieldModal = openFieldModal;
 })(window.EFM);

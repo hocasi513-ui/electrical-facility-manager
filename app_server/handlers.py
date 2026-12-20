@@ -227,6 +227,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_download(data, "text/csv; charset=utf-8", filename)
             if res == "categories" and len(rest) == 0:
                 return self._send_json(200, store.categories_info())
+            if res == "fields" and len(rest) == 0:
+                return self._send_json(200, store.fields_info())
             if res == "dashboard":
                 return self._send_json(200, store.dashboard())
             if res == "equipment":
@@ -303,6 +305,9 @@ class Handler(BaseHTTPRequestHandler):
             if res == "categories" and len(rest) == 0:
                 data = self._read_json(required=True)
                 return self._send_json(200, store.update_categories(data))
+            if res == "fields" and len(rest) == 0:
+                data = self._read_json(required=True)
+                return self._send_json(200, store.update_fields(data))
             if res == "equipment" and len(rest) == 1 and rest[0].isdigit():
                 data = self._read_json(required=True)
                 return self._send_json(200, store.update_equipment(int(rest[0]), data))
@@ -449,6 +454,34 @@ def safe_console():
                 pass
 
 
+# ----------------------------------------------------------------------
+#  실행 중인 서버 PID 파일 (v1.3 — 배경 실행·서버종료.bat 용)
+# ----------------------------------------------------------------------
+def write_pid_file(pid_path):
+    try:
+        parent = os.path.dirname(pid_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = pid_path + ".tmp"
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+        os.replace(tmp, pid_path)
+        return True
+    except OSError as e:
+        sys.stdout.write("[경고] PID 파일을 저장하지 못했습니다: %s (%s)\n" % (pid_path, e))
+        return False
+
+
+def remove_pid_file(pid_path):
+    try:
+        with open(pid_path, "r", encoding="ascii") as f:
+            content = f.read().strip()
+        if content == str(os.getpid()):
+            os.remove(pid_path)
+    except OSError:
+        pass
+
+
 def print_banner(host, port, db_path, settings):
     ips = get_lan_ips()
     lines = []
@@ -471,7 +504,8 @@ def print_banner(host, port, db_path, settings):
         lines.append("  자동 보조 백업        : 꺼짐 (웹 화면 상단 [백업 설정]에서 폴더 지정)")
     lines.append("  설비 분류             : %s" % " / ".join(settings.get("categories") or []))
     lines.append("-" * 64)
-    lines.append("  * 끄려면 이 창에서 Ctrl+C 를 누르거나 창을 닫으세요.")
+    lines.append("  * 끄려면 Ctrl+C 를 누르거나 [서버종료.bat] 을 실행하세요.")
+    lines.append("  * 백그라운드(검은 창 없이) 실행: [배경실행.vbs] 더블클릭")
     lines.append("  * 동료 PC에서 접속이 안 되면 Windows 방화벽 알림에서 '허용'을 눌러 주세요.")
     lines.append("=" * 64)
     print("\n".join(lines), flush=True)
@@ -526,6 +560,10 @@ def main(argv=None):
 
     print_banner(args.host, port, db_path, backup_manager.public_settings())
 
+    # v1.3 — 실행 중인 서버 PID 를 data 폴더에 기록 (배경 실행 후 [서버종료.bat] 으로 종료)
+    pid_path = os.path.join(os.path.dirname(db_path), "server.pid")
+    write_pid_file(pid_path)
+
     if args.open:
         url = "http://localhost:%d" % port
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
@@ -539,6 +577,7 @@ def main(argv=None):
             httpd.server_close()
         except Exception:
             pass
+        remove_pid_file(pid_path)
         backup_manager.stop()
         db.close()
     return 0

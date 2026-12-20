@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Electrical Facility Manager v1.2.1
+title Electrical Facility Manager v1.3.0
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 

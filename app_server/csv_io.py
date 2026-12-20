@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from datetime import date
 
@@ -20,12 +21,15 @@ from .common import (
     ApiError,
     clean_str,
     csv_bytes,
+    default_equipment_fields,
     now_str,
     part_is_low,
     parse_bool,
+    sanitize_equipment_fields,
     today_str,
 )
 from .config import (
+    EQUIPMENT_BUILTIN_FIELDS,
     IMPORT_HEADERS,
     IMPORT_PREVIEW_LIMIT,
     IMPORT_TEMPLATE_FILES,
@@ -36,6 +40,122 @@ from .config import (
     WORK_TYPES,
     WORK_TYPE_ALIASES,
 )
+
+
+# ======================================================================
+#  v1.3 — 설비 항목(필드) 설정 기반 동적 컬럼
+# ======================================================================
+
+EQUIPMENT_PRE_STATUS_BUILTINS = ["location", "voltage", "capacity", "current_rating"]
+EQUIPMENT_POST_STATUS_BUILTINS = ["last_inspected", "next_inspection"]
+BUILTIN_DEFS_BY_KEY = {d["key"]: d for d in EQUIPMENT_BUILTIN_FIELDS}
+
+
+def _fields_cfg(field_config):
+    if field_config is None:
+        return default_equipment_fields()
+    return sanitize_equipment_fields(field_config)
+
+
+def _builtin_state(cfg, key):
+    return (cfg.get("builtin") or {}).get(key) or {}
+
+
+def _builtin_visible(cfg, key):
+    return bool(_builtin_state(cfg, key).get("visible", True))
+
+
+def _builtin_label(cfg, key):
+    d = BUILTIN_DEFS_BY_KEY[key]
+    return _builtin_state(cfg, key).get("label") or d["label"]
+
+
+def _builtin_import_header(cfg, key):
+    d = BUILTIN_DEFS_BY_KEY[key]
+    label = _builtin_label(cfg, key)
+    return label if label != d["label"] else d["import_header"]
+
+
+def _builtin_export_header(cfg, key):
+    d = BUILTIN_DEFS_BY_KEY[key]
+    label = _builtin_label(cfg, key)
+    return label if label != d["label"] else d["export_header"]
+
+
+def _norm_hdr(value):
+    return re.sub(r"\s+", "", str(value if value is not None else "").replace("\ufeff", "")).strip("*")
+
+
+def equipment_import_columns(cfg, include_hidden_custom=False):
+    """설비 CSV 가져오기/양식 내부 컬럼 목록 (표시 중인 기본 항목 + 사용자 항목).
+
+    internal: 요청 안에서 값을 찾을 때 쓰는 키 (기본 항목은 원래 머리글, 사용자 항목은 cf::키)
+    header  : 실제 CSV 머리글 (이름을 바꿨으면 바뀐 이름)
+    """
+    cfg = _fields_cfg(cfg)
+    cols = [
+        {"internal": "설비코드", "header": "설비코드", "kind": "core"},
+        {"internal": "설비명", "header": "설비명", "kind": "core"},
+        {"internal": "구분", "header": "구분", "kind": "core"},
+        {"internal": "상위설비코드", "header": "상위설비코드", "kind": "core"},
+    ]
+
+    def add_builtin(key):
+        if not _builtin_visible(cfg, key):
+            return
+        d = BUILTIN_DEFS_BY_KEY[key]
+        cols.append({"internal": d["import_header"], "header": _builtin_import_header(cfg, key),
+                     "kind": "builtin", "key": key})
+
+    for key in EQUIPMENT_PRE_STATUS_BUILTINS:
+        add_builtin(key)
+    cols.append({"internal": "상태", "header": "상태", "kind": "core"})
+    for key in EQUIPMENT_POST_STATUS_BUILTINS:
+        add_builtin(key)
+    for c in cfg["custom"]:
+        if not include_hidden_custom and not c.get("visible", True):
+            continue
+        cols.append({"internal": "cf::" + c["key"], "header": c["label"], "kind": "custom",
+                     "key": c["key"], "custom": c})
+    add_builtin("notes")
+    return cols
+
+
+def equipment_export_columns(cfg):
+    """설비 CSV 내보내기 컬럼 목록 (고정 열 + 표시 중인 기본·사용자 항목)."""
+    cfg = _fields_cfg(cfg)
+    cols = [
+        {"key": "id", "header": "번호"},
+        {"key": "name", "header": "설비명"},
+        {"key": "code", "header": "코드"},
+        {"key": "category", "header": "구분"},
+        {"key": "parent_name", "header": "상위 설비"},
+    ]
+    for key in EQUIPMENT_PRE_STATUS_BUILTINS:
+        if _builtin_visible(cfg, key):
+            cols.append({"key": key, "header": _builtin_export_header(cfg, key)})
+    cols.append({"key": "status", "header": "상태"})
+    for key in EQUIPMENT_POST_STATUS_BUILTINS:
+        if _builtin_visible(cfg, key):
+            cols.append({"key": key, "header": _builtin_export_header(cfg, key)})
+    for c in cfg["custom"]:
+        if c.get("visible", True):
+            cols.append({"key": "cf::" + c["key"], "header": c["label"], "custom": c})
+    if _builtin_visible(cfg, "notes"):
+        cols.append({"key": "notes", "header": _builtin_export_header(cfg, "notes")})
+    return cols
+
+
+def _custom_sample_value(field):
+    ftype = field.get("type") or "text"
+    if ftype == "number":
+        return "0"
+    if ftype == "date":
+        return "2026-01-01"
+    if ftype == "select":
+        opts = field.get("options") or []
+        return str(opts[0]) if opts else ""
+    return "예시값"
 
 
 # ======================================================================
@@ -110,12 +230,13 @@ def parse_import_int(value, label):
     return n
 
 
-def parse_import_rows(csv_text, typ):
+def parse_import_rows(csv_text, typ, field_config=None):
     """CSV 텍스트 → [(행번호, {표준열이름: 값}), ...].
 
     - UTF-8 BOM, \r\n, 따옴표로 감싼 쉼표·줄바꿈, ```csv 코드블록 처리
     - 엑셀에서 복사한 탭 구분 텍스트도 허용
     - 머리글 열 순서가 달라도 열 이름으로 찾고, 모르는 열은 무시
+    - v1.3: 설비(type=equipment)는 field_config 에 따라 표시 중인 기본 항목 + 사용자 항목 머리글을 인식
     """
     if typ not in IMPORT_HEADERS:
         raise ApiError(400, "type 값은 equipment, parts, logs 중 하나여야 합니다.")
@@ -135,8 +256,23 @@ def parse_import_rows(csv_text, typ):
     except csv.Error as e:
         raise ApiError(400, "CSV 형식을 해석할 수 없습니다: %s" % e)
 
-    canonical = IMPORT_HEADERS[typ]
-    canon_norm = {re.sub(r"\s+", "", h): h for h in canonical}
+    if typ == "equipment" and field_config is not None:
+        cfg = _fields_cfg(field_config)
+        cols = equipment_import_columns(cfg, include_hidden_custom=True)
+        canonical = [c["internal"] for c in cols]
+        display_headers = [c["header"] for c in cols]
+        alias = {}
+        for c in cols:
+            alias[_norm_hdr(c["header"])] = c["internal"]
+            if c["kind"] == "builtin":
+                d = BUILTIN_DEFS_BY_KEY[c["key"]]
+                alias.setdefault(_norm_hdr(d["import_header"]), c["internal"])
+                alias.setdefault(_norm_hdr(d["label"]), c["internal"])
+    else:
+        canonical = list(IMPORT_HEADERS[typ])
+        display_headers = list(canonical)
+        alias = {_norm_hdr(h): h for h in canonical}
+    canon_norm = alias
     header_idx = None
     col_map = None
     for i, row in enumerate(raw_rows):
@@ -145,7 +281,7 @@ def parse_import_rows(csv_text, typ):
             continue
         mapped = {}
         for j, cell in enumerate(cells):
-            key = re.sub(r"\s+", "", cell.replace("\ufeff", "")).strip("*")
+            key = _norm_hdr(cell)
             if key in canon_norm and canon_norm[key] not in mapped:
                 mapped[canon_norm[key]] = j
         missing = [h for h in REQUIRED_IMPORT_HEADERS[typ] if h not in mapped]
@@ -153,7 +289,7 @@ def parse_import_rows(csv_text, typ):
             raise ApiError(
                 400,
                 "CSV 머리글을 인식할 수 없습니다. %s 열이 필요합니다.\n표준 양식 머리글: %s\n받은 머리글: %s" % (
-                    ", ".join("'%s'" % m for m in missing), ",".join(canonical), " | ".join(cells[:10]) or "(빈 줄)"),
+                    ", ".join("'%s'" % m for m in missing), ",".join(display_headers), " | ".join(cells[:10]) or "(빈 줄)"),
             )
         header_idx, col_map = i, mapped
         break
@@ -173,10 +309,37 @@ def parse_import_rows(csv_text, typ):
     return out
 
 
-def import_template(typ):
+def import_template(typ, field_config=None):
     """표준 CSV 양식 (UTF-8 BOM) 바이트와 파일 이름."""
     if typ not in IMPORT_TYPES:
         raise ApiError(400, "type 값은 equipment, parts, logs 중 하나여야 합니다.")
+    if typ == "equipment":
+        cfg = _fields_cfg(field_config)
+        cols = equipment_import_columns(cfg)
+        header = [c["header"] for c in cols]
+        base_rows = IMPORT_TEMPLATE_ROWS["equipment"]
+        # 기본 예시 행을 내부 키 → 값 매핑으로 바꾼다
+        sample_maps = []
+        for r_idx in range(2):
+            old = base_rows[r_idx]
+            m = {
+                "설비코드": old[0], "설비명": old[1], "구분": old[2], "상위설비코드": old[3],
+                "설치위치": old[4], "전압": old[5], "용량": old[6], "정격전류": old[7],
+                "상태": old[8], "최근점검일": old[9], "차기점검일": old[10], "비고": old[11],
+            }
+            sample_maps.append(m)
+        rows_out = []
+        for r_idx in range(2):
+            row = []
+            for c in cols:
+                if c["kind"] == "core":
+                    row.append(sample_maps[r_idx].get(c["internal"], ""))
+                elif c["kind"] == "builtin":
+                    row.append(sample_maps[r_idx].get(c["internal"], ""))
+                else:
+                    row.append(_custom_sample_value(c["custom"]))
+            rows_out.append(row)
+        return csv_bytes(header, rows_out), IMPORT_TEMPLATE_FILES[typ]
     data = csv_bytes(IMPORT_HEADERS[typ], IMPORT_TEMPLATE_ROWS[typ])
     return data, IMPORT_TEMPLATE_FILES[typ]
 
@@ -185,9 +348,11 @@ def import_template(typ):
 #  설비 일괄 가져오기 계획 / 적용
 # ======================================================================
 
-def plan_equipment_import(db, rows, mode, categories):
+def plan_equipment_import(db, rows, mode, categories, field_config=None):
     errors, warnings, ops = [], [], []
     categories = list(categories or [])
+    field_cfg = _fields_cfg(field_config)
+    custom_defs = list(field_cfg.get("custom") or [])
     db_rows = db.query_all("SELECT * FROM equipment ORDER BY id")
     existing_by_code = {}
     id_to_code = {}
@@ -261,6 +426,29 @@ def plan_equipment_import(db, rows, mode, categories):
         capacity = clean_str(rec.get("용량"), 60)
         current_rating = clean_str(rec.get("정격전류"), 60)
         notes = clean_str(rec.get("비고"), 2000)
+        # v1.3 — 사용자 항목(custom_fields): 형식별 기본 검사
+        custom_vals = {}
+        for cd in custom_defs:
+            ckey = cd["key"]
+            clabel = cd["label"]
+            craw = clean_str(rec.get("cf::" + ckey), 500)
+            ctype = cd.get("type") or "text"
+            if craw:
+                if ctype == "number":
+                    compact = craw.replace(",", "").strip()
+                    if not re.match(r"^-?\d+(?:\.\d+)?$", compact):
+                        row_errs.append("%s '%s'은(는) 숫자여야 합니다." % (clabel, craw))
+                elif ctype == "date":
+                    try:
+                        craw = normalize_import_date(craw)
+                    except ValueError:
+                        row_errs.append("%s '%s'은(는) 올바른 날짜(YYYY-MM-DD)가 아닙니다." % (clabel, craw))
+                elif ctype == "select":
+                    opts = cd.get("options") or []
+                    if opts and craw not in opts:
+                        warnings.append({"row": row_no, "message": "%s '%s'을(를) 선택목록(%s)에 없는 값이라 입력한 그대로 저장합니다." % (
+                            clabel, craw, " / ".join(opts))})
+            custom_vals[ckey] = craw
         if row_errs:
             errors.append({"row": row_no, "message": " / ".join(row_errs)})
             continue
@@ -280,6 +468,14 @@ def plan_equipment_import(db, rows, mode, categories):
             stat_display = status_norm
         else:
             stat_display = "정상" if action == "insert" else "기존 유지"
+        preview = {
+                "code": code, "name": name, "category": cat_display, "parent_code": parent_code,
+                "status": stat_display, "location": location, "voltage": voltage, "capacity": capacity,
+                "current_rating": current_rating, "last_inspected": last_date or last_raw,
+                "next_inspection": next_date or next_raw, "notes": notes,
+            }
+        for cd in custom_defs:
+            preview["cf::" + cd["key"]] = custom_vals.get(cd["key"], "")
         ops.append({
             "row": row_no, "action": action, "code": code,
             "data": {
@@ -288,11 +484,9 @@ def plan_equipment_import(db, rows, mode, categories):
                 "last_date_raw": last_raw, "last_inspected": last_date,
                 "next_date_raw": next_raw, "next_inspection": next_date,
                 "notes": notes, "parent_code": parent_code,
+                "custom": {k: v for k, v in custom_vals.items() if v != ""},
             },
-            "preview": {
-                "code": code, "name": name, "category": cat_display, "parent_code": parent_code,
-                "status": stat_display, "location": location,
-            },
+            "preview": preview,
         })
 
     # 2-pass 상위설비코드 해석:
@@ -365,13 +559,15 @@ def apply_equipment_import(c, ops):
             skipped += 1
             continue
         if action == "insert":
+            cf_json = json.dumps(d.get("custom") or {}, ensure_ascii=False)
             cur = c.execute(
                 """INSERT INTO equipment (name, code, category, parent_id, location, voltage, capacity,
-                       current_rating, status, last_inspected, next_inspection, notes, is_sample, created_at, updated_at)
-                   VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,0,?,?)""",
+                       current_rating, status, last_inspected, next_inspection, notes, custom_fields,
+                       is_sample, created_at, updated_at)
+                   VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?,?,0,?,?)""",
                 (d["name"], code, d["category_raw"] or "기타", d["location"], d["voltage"], d["capacity"],
                  d["current_rating"], d["status_norm"] or "정상", d["last_inspected"], d["next_inspection"],
-                 d["notes"], ts, ts),
+                 d["notes"], cf_json, ts, ts),
             )
             new_id = cur.lastrowid
             if code:
@@ -395,11 +591,22 @@ def apply_equipment_import(c, ops):
             new_last = d["last_inspected"] if d["last_date_raw"] != "" else existing["last_inspected"]
             new_next = d["next_inspection"] if d["next_date_raw"] != "" else existing["next_inspection"]
             new_notes = d["notes"] if d["notes"] != "" else existing["notes"]
+            # v1.3 — 사용자 항목: 빈 칸은 기존 값 유지, 값이 있으면 덮어쓰기
+            try:
+                old_cf = json.loads(existing["custom_fields"]) if existing["custom_fields"] else {}
+            except (ValueError, TypeError, KeyError, IndexError):
+                old_cf = {}
+            if not isinstance(old_cf, dict):
+                old_cf = {}
+            new_cf = dict(old_cf)
+            for ck, cv in (d.get("custom") or {}).items():
+                if cv != "":
+                    new_cf[ck] = cv
             c.execute(
                 """UPDATE equipment SET name=?, category=?, location=?, voltage=?, capacity=?, current_rating=?,
-                       status=?, last_inspected=?, next_inspection=?, notes=?, is_sample=0, updated_at=? WHERE id=?""",
+                       status=?, last_inspected=?, next_inspection=?, notes=?, custom_fields=?, is_sample=0, updated_at=? WHERE id=?""",
                 (d["name"], new_cat, new_loc, new_volt, new_cap, new_cur, new_status, new_last, new_next,
-                 new_notes, ts, eid),
+                 new_notes, json.dumps(new_cf, ensure_ascii=False), ts, eid),
             )
             if d["parent_code"]:
                 pending_parents.append((eid, d["parent_code"]))
@@ -737,16 +944,20 @@ def run_import(store, data):
     csv_text = data.get("csv_text")
     if not isinstance(csv_text, str) or not csv_text.strip():
         raise ApiError(400, "CSV 내용(csv_text)이 비어 있습니다.")
-    rows = parse_import_rows(csv_text, typ)
+    rows = parse_import_rows(csv_text, typ,
+                             field_config=(store.current_equipment_fields()
+                                           if (typ == "equipment" and hasattr(store, "current_equipment_fields"))
+                                           else None))
     if not rows:
         raise ApiError(400, "CSV에 머리글 아래 자료 행이 없습니다.")
 
     db = store.db
     categories = store.current_categories()
+    fields_cfg = store.current_equipment_fields() if hasattr(store, "current_equipment_fields") else default_equipment_fields()
 
     def build_plan():
         if typ == "equipment":
-            errors, warnings, ops = plan_equipment_import(db, rows, mode, categories)
+            errors, warnings, ops = plan_equipment_import(db, rows, mode, categories, field_config=fields_cfg)
             new_cats = _new_equipment_categories(ops, categories)
         elif typ == "parts":
             errors, warnings, ops = plan_parts_import(db, rows, mode)
@@ -797,17 +1008,32 @@ def run_import(store, data):
 #  도메인 CSV 내보내기 (GET /api/export/csv)
 # ======================================================================
 
-def export_payload(db, typ, log_select):
+def export_payload(db, typ, log_select, field_config=None):
     if typ == "equipment":
         rows = db.query_all(
             "SELECT e.*, p.name AS parent_name FROM equipment e LEFT JOIN equipment p ON p.id=e.parent_id ORDER BY e.id"
         )
-        header = ["번호", "설비명", "코드", "구분", "상위 설비", "설치 위치", "전압", "용량", "정격전류",
-                  "상태", "최근 점검일", "차기 점검일", "비고"]
-        data = [[
-            r["id"], r["name"], r["code"], r["category"], r["parent_name"] or "", r["location"], r["voltage"],
-            r["capacity"], r["current_rating"], r["status"], r["last_inspected"], r["next_inspection"], r["notes"],
-        ] for r in rows]
+        cfg = _fields_cfg(field_config)
+        cols = equipment_export_columns(cfg)
+        header = [c["header"] for c in cols]
+        data = []
+        for r in rows:
+            try:
+                cf = json.loads(r["custom_fields"]) if r["custom_fields"] else {}
+            except (ValueError, TypeError, KeyError, IndexError):
+                cf = {}
+            if not isinstance(cf, dict):
+                cf = {}
+            row = []
+            for c in cols:
+                key = c["key"]
+                if key.startswith("cf::"):
+                    row.append(cf.get(key[4:], ""))
+                elif key == "parent_name":
+                    row.append(r["parent_name"] or "")
+                else:
+                    row.append(r[key])
+            data.append(row)
         return header, data, "설비목록.csv"
     if typ == "parts":
         rows = db.query_all(

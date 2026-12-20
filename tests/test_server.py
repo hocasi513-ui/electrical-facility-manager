@@ -29,6 +29,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -222,7 +223,7 @@ class TestStaticAndInfo(ServerTestCase):
         self.assertIn("text/html", h["content-type"])
         html = raw.decode("utf-8")
         self.assertIn("전기 설비 관리 시스템", html)
-        self.assertIn("v1.2.1", html)
+        self.assertIn("v1.3.0", html)
         # v1.2: index.html 은 화면 틀만 담고 CSS·JS 는 모듈 파일로 분리되어 있다
         self.assertIn('<link rel="stylesheet" href="/static/css/style.css">', html)
         for src in ("state.js", "api.js", "equipment.js", "parts.js", "logs.js", "import_csv.js", "settings_auth.js", "app.js"):
@@ -235,6 +236,10 @@ class TestStaticAndInfo(ServerTestCase):
         self.assertIn("모두 펼치기", html)
         self.assertIn("모두 접기", html)
         self.assertIn("편집 허용", html)
+        # v1.3 — 항목 설정 버튼 · 동적 트리 헤더
+        self.assertIn("항목 설정", html)
+        self.assertIn("fieldMgrBtn", html)
+        self.assertIn("equipTableHead", html)
 
         st, _, raw2 = self.get("/static/index.html", expect_json=False)
         self.assertEqual(st, 200)
@@ -245,7 +250,7 @@ class TestStaticAndInfo(ServerTestCase):
 
         st, _, info = self.get("/api/server-info")
         self.assertEqual(st, 200)
-        self.assertEqual(info["version"], "1.2.1")
+        self.assertEqual(info["version"], "1.3.0")
         self.assertEqual(info["port"], self.port)
         self.assertEqual(os.path.abspath(info["db_path"]), os.path.abspath(self.db_path))
         self.assertTrue(info["primary_url"].startswith("http://"))
@@ -1028,7 +1033,7 @@ class TestHttpDetails(ServerTestCase):
         st, _, ping = self.get("/api/ping")
         self.assertEqual(st, 200)
         self.assertTrue(ping["ok"])
-        self.assertEqual(ping["version"], "1.2.1")
+        self.assertEqual(ping["version"], "1.3.0")
 
 
 # ======================================================================
@@ -2015,6 +2020,630 @@ class TestCategoriesEditLock(CategoriesTestCase):
         self.assertEqual(st, 401)
         st, _, err = self.put_categories(ok["categories"] + ["차단시험2"], token=token)
         self.assertEqual(st, 401)   # 재시작으로 메모리 토큰 소멸
+
+
+# ======================================================================
+#  v1.3 — 설비 항목 설정(No-Code) · 사용자 항목 · 동적 CSV · 배경 실행(PID)
+# ======================================================================
+
+class FieldsTestCase(ServerTestCase):
+    def get_fields(self):
+        st, _, info = self.get("/api/fields")
+        self.assertEqual(st, 200, info)
+        return info
+
+    def put_fields(self, body, token=None):
+        headers = {"X-Edit-Token": token} if token else None
+        return call(self.port, "PUT", "/api/fields", body, headers=headers)
+
+    def payload_from(self, info, custom=None, builtin_overrides=None):
+        builtin = {}
+        for f in info["builtin_fields"]:
+            builtin[f["key"]] = {"visible": f["visible"], "label": f["label"]}
+        for k, v in (builtin_overrides or {}).items():
+            builtin[k] = v
+        if custom is None:
+            custom = [{"key": c["key"], "label": c["label"], "type": c["type"],
+                       "options": c.get("options") or [], "visible": c["visible"]} for c in info["custom_fields"]]
+        return {"builtin": builtin, "custom": custom}
+
+    def add_custom(self, defs):
+        info = self.get_fields()
+        custom = [{"key": c["key"], "label": c["label"], "type": c["type"],
+                   "options": c.get("options") or [], "visible": c["visible"]} for c in info["custom_fields"]]
+        custom.extend(defs)
+        st, _, res = self.put_fields(self.payload_from(info, custom=custom))
+        self.assertEqual(st, 200, res)
+        return res
+
+    def import_csv(self, typ, csv_text, mode="upsert", dry_run=True, token=None):
+        body = {"type": typ, "csv_text": csv_text, "mode": mode, "dry_run": dry_run}
+        headers = {"X-Edit-Token": token} if token else None
+        return call(self.port, "POST", "/api/import/csv", body, headers=headers)
+
+    def equip_by_code(self, code):
+        st, _, items = self.get("/api/equipment")
+        self.assertEqual(st, 200)
+        for e in items:
+            if e["code"] == code:
+                return e
+        return None
+
+
+class TestFieldsConfig(FieldsTestCase):
+    def test_default_fields_configuration(self):
+        info = self.get_fields()
+        self.assertEqual([c["key"] for c in info["core_fields"]], ["name", "code", "category", "parent_id", "status"])
+        for c in info["core_fields"]:
+            self.assertTrue(c["required"])
+        builtin = info["builtin_fields"]
+        self.assertEqual([f["key"] for f in builtin],
+                         ["location", "voltage", "capacity", "current_rating", "last_inspected", "next_inspection", "notes"])
+        self.assertEqual([f["label"] for f in builtin],
+                         ["설치위치", "전압", "용량", "정격전류", "최근 점검일", "차기 점검일", "비고"])
+        for f in builtin:
+            self.assertTrue(f["visible"])
+            self.assertFalse(f["custom"])
+        self.assertEqual(info["custom_fields"], [])
+        self.assertEqual(len(info["fields"]), 7)
+        # /api/settings 에도 항목 설정이 포함된다
+        st, _, s = self.get("/api/settings")
+        self.assertEqual(st, 200)
+        self.assertIn("equipment_fields", s)
+        self.assertEqual(set(s["equipment_fields"]["builtin"].keys()), {f["key"] for f in builtin})
+        self.assertEqual(s["equipment_fields"]["custom"], [])
+
+    def test_toggle_visibility_label_and_restart_persistence(self):
+        st, _, res = self.put_fields({"builtin": {"last_inspected": {"visible": False},
+                                                   "next_inspection": {"visible": False},
+                                                   "voltage": {"label": "전압(V)"}}})
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["changed"])
+        vis = {f["key"]: f["visible"] for f in res["builtin_fields"]}
+        self.assertFalse(vis["last_inspected"])
+        self.assertFalse(vis["next_inspection"])
+        self.assertTrue(vis["location"])
+        self.assertEqual({f["key"]: f["label"] for f in res["builtin_fields"]}["voltage"], "전압(V)")
+
+        info = self.get_fields()
+        self.assertFalse({f["key"]: f["visible"] for f in info["builtin_fields"]}["last_inspected"])
+        self.assertEqual({f["key"]: f["label"] for f in info["builtin_fields"]}["voltage"], "전압(V)")
+        st, _, s = self.get("/api/settings")
+        self.assertFalse(s["equipment_fields"]["builtin"]["next_inspection"]["visible"])
+        with open(self.settings_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertIn("equipment_fields", saved)
+        self.assertFalse(saved["equipment_fields"]["builtin"]["last_inspected"]["visible"])
+        self.assertEqual(saved["equipment_fields"]["builtin"]["voltage"]["label"], "전압(V)")
+
+        # 재시작 후에도 유지
+        self.assertEqual(self._restart_server(), 0)
+        info2 = self.get_fields()
+        self.assertFalse({f["key"]: f["visible"] for f in info2["builtin_fields"]}["next_inspection"])
+        self.assertEqual({f["key"]: f["label"] for f in info2["builtin_fields"]}["voltage"], "전압(V)")
+
+        # true/false 축약형으로 다시 표시
+        st, _, res2 = self.put_fields({"builtin": {"next_inspection": True, "last_inspected": True, "voltage": {"label": "전압"}}})
+        self.assertEqual(st, 200, res2)
+        vis2 = {f["key"]: f["visible"] for f in res2["builtin_fields"]}
+        self.assertTrue(vis2["next_inspection"])
+        self.assertTrue(vis2["last_inspected"])
+        self.assertEqual({f["key"]: f["label"] for f in res2["builtin_fields"]}["voltage"], "전압")
+        # 일부만 보내면 나머지 설정은 유지된다
+        self.assertTrue({f["key"]: f["visible"] for f in res2["builtin_fields"]}["location"])
+
+    def test_dashboard_alerts_when_next_inspection_hidden(self):
+        st, _, d0 = self.get("/api/dashboard")
+        self.assertEqual(st, 200)
+        self.assertEqual(d0["alert"]["total"], 2)
+        self.assertEqual(d0["alert"]["overdue"], 2)
+        self.assertEqual(d0["upcoming"]["total"], 2)
+        self.assertEqual({a["name"] for a in d0["alert"]["items"]}, {"서브판넬 SDP-1B", "서브판넬 SDP-2A"})
+
+        # 최근 점검일만 숨겨도 대시보드 날짜 집계는 그대로
+        st, _, _ = self.put_fields({"builtin": {"last_inspected": False}})
+        self.assertEqual(st, 200)
+        d1 = self.get("/api/dashboard")[2]
+        self.assertEqual(d1["alert"]["total"], 2)
+        self.assertEqual(d1["upcoming"]["total"], 2)
+
+        # 차기 점검일을 숨기면 날짜 기준 경고(기한경과·임박)는 집계하지 않는다
+        st, _, _ = self.put_fields({"builtin": {"next_inspection": False}})
+        self.assertEqual(st, 200)
+        d2 = self.get("/api/dashboard")[2]
+        self.assertEqual(d2["alert"]["total"], 1)
+        self.assertEqual(d2["alert"]["overdue"], 0)
+        self.assertEqual(d2["upcoming"]["total"], 0)
+        self.assertEqual([a["name"] for a in d2["alert"]["items"]], ["서브판넬 SDP-1B"])
+        item = d2["alert"]["items"][0]
+        self.assertEqual(item["reasons"], ["점검필요"])
+        self.assertIsNone(item["days"])
+        self.assertEqual(item["next_inspection"], "")
+
+        # 상태가 고장/점검필요인 설비는 차기 점검일이 숨겨져도 계속 경고된다
+        st, _, bad = self.post("/api/equipment", {"name": "고장 설비", "code": "BAD-9", "status": "고장",
+                                                  "next_inspection": "2020-01-01"})
+        self.assertEqual(st, 201, bad)
+        d3 = self.get("/api/dashboard")[2]
+        self.assertEqual(d3["alert"]["total"], 2)
+        self.assertEqual(d3["alert"]["overdue"], 0)
+        self.assertEqual(d3["upcoming"]["total"], 0)
+        names_reasons = {a["name"]: a["reasons"] for a in d3["alert"]["items"]}
+        self.assertEqual(names_reasons["고장 설비"], ["고장"])
+
+        # 다시 표시하면 날짜 기준 경고가 돌아온다 (SDP-1B, SDP-2A 기한경과 + 고장 설비 기한경과)
+        st, _, _ = self.put_fields({"builtin": {"next_inspection": True}})
+        self.assertEqual(st, 200)
+        d4 = self.get("/api/dashboard")[2]
+        self.assertEqual(d4["alert"]["total"], 3)
+        self.assertEqual(d4["alert"]["overdue"], 3)
+        self.assertEqual(d4["upcoming"]["total"], 2)
+
+    def test_custom_fields_add_rename_delete_and_validation(self):
+        res = self.add_custom([
+            {"label": "제조사", "type": "text"},
+            {"label": "설치연도", "type": "number"},
+            {"label": "절연저항", "type": "number"},
+            {"label": "전압등급", "type": "select", "options": ["22.9kV", "380/220V", " 22.9kV ", "110V"]},
+        ])
+        custom = res["custom_fields"]
+        self.assertEqual([c["label"] for c in custom], ["제조사", "설치연도", "절연저항", "전압등급"])
+        for c in custom:
+            self.assertTrue(c["key"].startswith("cf_"))
+            self.assertTrue(c["custom"])
+            self.assertTrue(c["visible"])
+        self.assertEqual(custom[0]["type"], "text")
+        self.assertEqual(custom[1]["type"], "number")
+        self.assertEqual(custom[3]["type"], "select")
+        self.assertEqual(custom[3]["options"], ["22.9kV", "380/220V", "110V"])   # 공백 정리·중복 제거
+        self.assertEqual(custom[3]["type_label"], "선택목록")
+
+        # ---- 검증 오류 400 ----
+        info = self.get_fields()
+        cur = [{"key": c["key"], "label": c["label"], "type": c["type"], "options": c["options"], "visible": c["visible"]} for c in custom]
+        for bad in (
+            {"custom": cur + [{"label": "제조사", "type": "text"}]},                    # 중복 이름
+            {"custom": cur + [{"label": "전압", "type": "text"}]},                     # 기본 항목 이름과 충돌
+            {"custom": cur + [{"label": "최근점검일", "type": "text"}]},               # 기본 머리글과 충돌
+            {"custom": cur + [{"label": "설비명", "type": "text"}]},                   # 핵심 항목 이름과 충돌
+            {"custom": cur + [{"label": "", "type": "text"}]},                        # 빈 이름
+            {"custom": cur + [{"label": "가" * 41, "type": "text"}]},                  # 이름 길이
+            {"custom": cur + [{"label": "새항목", "type": "unknown"}]},                 # 잘못된 형식
+            {"custom": cur + [{"label": "새선택", "type": "select", "options": []}]},  # 선택목록 비어 있음
+            {"custom": cur + [{"label": "새항목", "type": "text", "key": "bad key!"}]},
+            {"custom": "not-a-list"},
+            {"builtin": {"unknown_field": True}},
+            {"builtin": {"location": {"label": "전압"}}},                                  # 기본 항목 이름 중복
+            {"builtin": {"voltage": {"label": "설비명"}}},                                # 핵심 항목 이름과 충돌
+            {"builtin": {"location": {"label": ""}}},
+        ):
+            st, _, err = self.put_fields(bad)
+            self.assertEqual(st, 400, (bad, err))
+            self.assertIn("error", err)
+        # 거부된 요청은 기존 설정을 바꾸지 않는다
+        after_bad = self.get_fields()
+        self.assertEqual(len(after_bad["custom_fields"]), 4)
+
+        # ---- 이름 수정 · 표시/숨김 ----
+        payload = self.payload_from(info)
+        payload["custom"][0]["label"] = "제조사명"
+        payload["custom"][1]["visible"] = False
+        payload["builtin"]["capacity"]["label"] = "정격용량"
+        st, _, ren = self.put_fields(payload)
+        self.assertEqual(st, 200, ren)
+        cmap = {c["key"]: c for c in ren["custom_fields"]}
+        c0 = custom[0]["key"]
+        c1 = custom[1]["key"]
+        self.assertEqual(cmap[c0]["label"], "제조사명")
+        self.assertFalse(cmap[c1]["visible"])
+        self.assertEqual({f["key"]: f["label"] for f in ren["builtin_fields"]}["capacity"], "정격용량")
+
+        # ---- 설비에 값 넣기 ----
+        st, _, eq = self.post("/api/equipment", {"name": "항목 삭제 시험 설비", "code": "DEL-1", "category": "변압기",
+                                                   "custom_fields": {c["key"]: "값%d" % i for i, c in enumerate(custom)}})
+        self.assertEqual(st, 201, eq)
+        self.assertEqual(eq["custom_fields"][c0], "값0")
+
+        # ---- 삭제: 설정에서 빠지고 설비 값도 정리된다 ----
+        payload2 = self.payload_from(ren)
+        payload2["custom"] = [c for c in payload2["custom"] if c["key"] != c0]
+        st, _, dele = self.put_fields(payload2)
+        self.assertEqual(st, 200, dele)
+        self.assertEqual([c["key"] for c in dele["custom_fields"]], [custom[1]["key"], custom[2]["key"], custom[3]["key"]])
+        eq_after = self.equip_by_code("DEL-1")
+        self.assertNotIn(c0, eq_after["custom_fields"])
+        self.assertIn(custom[2]["key"], eq_after["custom_fields"])
+
+        # ---- 재시작 후 유지 ----
+        self.assertEqual(self._restart_server(), 0)
+        info2 = self.get_fields()
+        self.assertEqual([c["label"] for c in info2["custom_fields"]], ["설치연도", "절연저항", "전압등급"])
+        self.assertEqual({c["key"]: c["visible"] for c in info2["custom_fields"]}[c1], False)
+        self.assertEqual({f["key"]: f["label"] for f in info2["builtin_fields"]}["capacity"], "정격용량")
+
+    def test_equipment_crud_and_search_custom_fields(self):
+        res = self.add_custom([{"label": "제조사", "type": "text"}, {"label": "설치연도", "type": "number"}])
+        k1, k2 = [c["key"] for c in res["custom_fields"]]
+        st, _, eq = self.post("/api/equipment", {"name": "사용자항목 설비", "code": "CF-1", "category": "변압기",
+                                                   "custom_fields": {k1: "한국전기", k2: "2021"}})
+        self.assertEqual(st, 201, eq)
+        self.assertEqual(eq["custom_fields"], {k1: "한국전기", k2: "2021"})
+
+        st, _, detail = self.get("/api/equipment/%d" % eq["id"])
+        self.assertEqual(st, 200)
+        self.assertEqual(detail["custom_fields"], {k1: "한국전기", k2: "2021"})
+
+        # PUT: 보낸 키만 갱신·빈 값은 제거, 안 보낸 키는 유지
+        st, _, upd = self.put("/api/equipment/%d" % eq["id"], {"custom_fields": {k2: "2022"}})
+        self.assertEqual(st, 200, upd)
+        self.assertEqual(upd["custom_fields"], {k1: "한국전기", k2: "2022"})
+        st, _, upd2 = self.put("/api/equipment/%d" % eq["id"], {"custom_fields": {k1: ""}})
+        self.assertEqual(st, 200, upd2)
+        self.assertEqual(upd2["custom_fields"], {k2: "2022"})
+        st, _, upd3 = self.put("/api/equipment/%d" % eq["id"], {"notes": "항목 안 보냄"})
+        self.assertEqual(st, 200, upd3)
+        self.assertEqual(upd3["custom_fields"], {k2: "2022"})
+
+        # 잘못된 custom_fields 는 400
+        st, _, err = self.post("/api/equipment", {"name": "나쁜 항목", "custom_fields": ["a"]})
+        self.assertEqual(st, 400, err)
+        self.assertIn("custom_fields", err["error"])
+        st, _, err = self.post("/api/equipment", {"name": "나쁜 키", "custom_fields": {"bad key!": "x"}})
+        self.assertEqual(st, 400, err)
+
+        # 검색: 사용자 항목 값으로도 찾는다 (서버 q 검색)
+        st, _, found = self.get("/api/equipment?q=" + urllib.parse.quote("한국전기"))
+        self.assertEqual(st, 200)
+        self.assertEqual([e["name"] for e in found], [])
+        st, _, upd4 = self.put("/api/equipment/%d" % eq["id"], {"custom_fields": {k1: "한국전기"}})
+        self.assertEqual(st, 200, upd4)
+        st, _, found = self.get("/api/equipment?q=" + urllib.parse.quote("한국전기"))
+        self.assertEqual(st, 200)
+        self.assertEqual([e["name"] for e in found], ["사용자항목 설비"])
+        st, _, found2 = self.get("/api/equipment?q=2022")
+        self.assertEqual([e["name"] for e in found2], ["사용자항목 설비"])
+
+        # 숨긴 기본 항목은 요청에 없어도 기존 값이 유지된다
+        st, _, _ = self.put_fields({"builtin": {"location": False}})
+        self.assertEqual(st, 200)
+        st, _, e2 = self.post("/api/equipment", {"name": "위치 숨김 설비", "location": "지하 1층", "code": "HID-1"})
+        self.assertEqual(st, 201)
+        st, _, e3 = self.put("/api/equipment/%d" % e2["id"], {"name": "위치 숨김 설비 수정"})
+        self.assertEqual(st, 200)
+        self.assertEqual(e3["location"], "지하 1층")
+
+    def test_csv_template_export_import_respect_visibility_and_custom(self):
+        res = self.add_custom([
+            {"label": "제조사", "type": "text"},
+            {"label": "설치연도", "type": "number"},
+            {"label": "절연저항", "type": "number"},
+            {"label": "전압등급", "type": "select", "options": ["22.9kV", "380/220V"]},
+            {"label": "설치일", "type": "date"},
+        ])
+        keys = [c["key"] for c in res["custom_fields"]]
+        # 최근 점검일·차기 점검일·비고 숨김
+        st, _, _ = self.put_fields({"builtin": {"last_inspected": False, "next_inspection": False, "notes": False}})
+        self.assertEqual(st, 200)
+
+        # ---- 표준 양식 ----
+        st, h, raw = self.get("/api/import/template?type=equipment", expect_json=False)
+        self.assertEqual(st, 200)
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        expected_header = ["설비코드", "설비명", "구분", "상위설비코드", "설치위치", "전압", "용량", "정격전류", "상태",
+                           "제조사", "설치연도", "절연저항", "전압등급", "설치일"]
+        self.assertEqual(rows[0], expected_header)
+        for hidden in ("최근점검일", "차기점검일", "비고"):
+            self.assertNotIn(hidden, rows[0])
+        for r in rows[1:]:
+            self.assertEqual(len(r), len(expected_header))
+        self.assertTrue(any(r[3] for r in rows[1:]))   # 상위설비코드 예시
+
+        # ---- 내보내기 CSV ----
+        st, h, raw = self.get("/api/export/csv?type=equipment", expect_json=False)
+        self.assertEqual(st, 200)
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        expected_export = ["번호", "설비명", "코드", "구분", "상위 설비", "설치 위치", "전압", "용량", "정격전류", "상태",
+                           "제조사", "설치연도", "절연저항", "전압등급", "설치일"]
+        self.assertEqual(rows[0], expected_export)
+        for hidden in ("최근 점검일", "차기 점검일", "비고"):
+            self.assertNotIn(hidden, rows[0])
+        self.assertEqual(len(rows) - 1, 12)
+        for r in rows[1:]:
+            self.assertEqual(len(r), len(expected_export))
+
+        # ---- 설비에 사용자 항목 값 저장 ----
+        st, _, eq1 = self.post("/api/equipment", {"name": "CSV 대상 설비", "code": "CSV-1", "category": "변압기",
+                                                    "location": "본관", "custom_fields": {keys[0]: "한국전기", keys[1]: "2021",
+                                                                                     keys[3]: "22.9kV", keys[4]: "2026-01-05"}})
+        self.assertEqual(st, 201, eq1)
+        st, _, raw = self.get("/api/export/csv?type=equipment", expect_json=False)
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        row = [r for r in rows if len(r) > 2 and r[2] == "CSV-1"][0]
+        self.assertEqual(row[10:15], ["한국전기", "2021", "", "22.9kV", "2026-01-05"])
+
+        # ---- 양식 머리글로 가져오기 (사용자 항목 포함) ----
+        header = ",".join(expected_header)
+        csv_text = (header + "\n"
+                    + "IMP-1,가져온 설비,변압기,,지하 1층,380V,500kVA,100A,정상,대한전기,2020,150.5,380/220V,2026.03.02\n"
+                    + "IMP-2,경고 설비,변압기,,2층,,,,정상,,,,,\n"
+                    + "TOTAL-BAD,숫자 오류 설비,변압기,,2층,,,,정상,제조회사,이십,,,\n"
+                    + "DATE-BAD,날짜 오류 설비,변압기,,2층,,,,정상,,,,,2026-13-40\n"
+                    + "SEL-WARN,선택 경고 설비,변압기,,2층,,,,정상,제조회사,2020,,기타등급,\n")
+        st, _, prev = self.import_csv("equipment", csv_text, dry_run=True)
+        self.assertEqual(st, 200, prev)
+        self.assertEqual(prev["to_insert"], 1 + 1 + 1)          # IMP-1, IMP-2, SEL-WARN
+        self.assertEqual(prev["error_count"], 2, prev["errors"])
+        err_text = " / ".join(e["message"] for e in prev["errors"])
+        self.assertIn("설치연도", err_text)
+        self.assertIn("설치일", err_text)
+        self.assertTrue(any("선택목록" in w["message"] for w in prev["warnings"]), prev["warnings"])
+
+        st, _, done = self.import_csv("equipment", csv_text, dry_run=False)
+        self.assertEqual(st, 200, done)
+        self.assertEqual(done["inserted"], 3)
+        self.assertEqual(done["error_count"], 2)
+        imp1 = self.equip_by_code("IMP-1")
+        self.assertEqual(imp1["custom_fields"][keys[0]], "대한전기")
+        self.assertEqual(imp1["custom_fields"][keys[1]], "2020")
+        self.assertEqual(imp1["custom_fields"][keys[2]], "150.5")
+        self.assertEqual(imp1["custom_fields"][keys[3]], "380/220V")
+        self.assertEqual(imp1["custom_fields"][keys[4]], "2026-03-02")   # 날짜 정규화
+        self.assertEqual(imp1["location"], "지하 1층")
+
+        # 업서트: 빈 사용자 항목 칸은 기존 값 유지
+        csv_up = header + "\nIMP-1,가져온 설비 수정,변압기,,별관,,,,점검필요,,,,,\n"
+        st, _, up = self.import_csv("equipment", csv_up, mode="upsert", dry_run=False)
+        self.assertEqual(st, 200, up)
+        imp1b = self.equip_by_code("IMP-1")
+        self.assertEqual(imp1b["name"], "가져온 설비 수정")
+        self.assertEqual(imp1b["custom_fields"][keys[0]], "대한전기")
+        self.assertEqual(imp1b["custom_fields"][keys[4]], "2026-03-02")
+        self.assertEqual(imp1b["notes"], "")   # 숨김 항목은 반영되지 않음
+
+        # 숨긴 기본 항목이 들어 있는 옛 양식 CSV: 숨긴 칸은 무시되고 기존 값이 유지된다
+        old_header = "설비코드,설비명,구분,상위설비코드,설치위치,전압,용량,정격전류,상태,최근점검일,차기점검일,비고"
+        before = self.equip_by_code("TR-01")
+        old_csv = old_header + "\nTR-01,변압기 TR-01,변압기,,본관 지하 1층 변전실,,,,정상,2030-01-01,2031-01-01,숨긴비고\n"
+        st, _, old_res = self.import_csv("equipment", old_csv, mode="upsert", dry_run=False)
+        self.assertEqual(st, 200, old_res)
+        after = self.equip_by_code("TR-01")
+        self.assertEqual(after["last_inspected"], before["last_inspected"])
+        self.assertEqual(after["next_inspection"], before["next_inspection"])
+        self.assertEqual(after["notes"], before["notes"])
+
+        # 다시 표시하면 양식·내보내기 머리글에 돌아온다
+        st, _, _ = self.put_fields({"builtin": {"last_inspected": True, "next_inspection": True, "notes": True}})
+        self.assertEqual(st, 200)
+        st, _, raw = self.get("/api/import/template?type=equipment", expect_json=False)
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        self.assertIn("최근점검일", rows[0])
+        self.assertIn("차기점검일", rows[0])
+        self.assertEqual(rows[0][-1], "비고")
+        st, _, raw = self.get("/api/export/csv?type=equipment", expect_json=False)
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+        self.assertIn("최근 점검일", rows[0])
+        self.assertIn("차기 점검일", rows[0])
+        self.assertEqual(rows[0][-1], "비고")
+
+    def test_custom_field_label_used_in_renamed_builtin_csv(self):
+        # 기본 항목 이름을 바꾸면 양식·내보내기 머리글에도 바뀐 이름이 쓰이고, 가져오기도 인식한다
+        st, _, _ = self.put_fields({"builtin": {"voltage": {"label": "전압(V)"}}})
+        self.assertEqual(st, 200)
+        st, _, raw = self.get("/api/import/template?type=equipment", expect_json=False)
+        header = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))[0]
+        self.assertIn("전압(V)", header)
+        self.assertNotIn("전압", header)
+        self.assertIn("설치위치", header)   # 이름은 그대로, 머리글만 바뀜
+        st, _, raw = self.get("/api/export/csv?type=equipment", expect_json=False)
+        header2 = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))[0]
+        self.assertIn("전압(V)", header2)
+        # 바뀐 머리글과 예전 기본 머리글 모두 인식
+        csv_new = ",".join(header) + "\nLBL-1,이름 바뀐 설비,변압기,,1층,380V,,,정상,,,\n"
+        st, _, prev = self.import_csv("equipment", csv_new, dry_run=False)
+        self.assertEqual(st, 200, prev)
+        e = self.equip_by_code("LBL-1")
+        self.assertEqual(e["voltage"], "380V")
+        csv_old = EQ_HEADER + "\nLBL-2,예전 머리글 설비,변압기,,1층,220V,,,정상,,,\n"
+        st, _, prev2 = self.import_csv("equipment", csv_old, dry_run=False)
+        self.assertEqual(st, 200, prev2)
+        self.assertEqual(self.equip_by_code("LBL-2")["voltage"], "220V")
+
+    def test_equipment_fields_can_also_be_updated_via_settings(self):
+        info = self.get_fields()
+        payload = self.payload_from(info, builtin_overrides={"notes": {"visible": False, "label": "비고"}})
+        st, _, res = self.put("/api/settings", {"equipment_fields": payload})
+        self.assertEqual(st, 200, res)
+        self.assertFalse({f["key"]: f["visible"] for f in self.get_fields()["builtin_fields"]}["notes"])
+        # 잘못된 설정은 /api/settings 로도 거부
+        bad = self.payload_from(self.get_fields())
+        bad["builtin"]["unknown"] = True
+        st, _, err = self.put("/api/settings", {"equipment_fields": bad})
+        self.assertEqual(st, 400, err)
+
+
+class TestFieldsEditLock(FieldsTestCase):
+    def test_edit_lock_protects_fields_modification(self):
+        st, _, res = self.put("/api/settings", {"edit_password": "field-pw"})
+        self.assertEqual(st, 200, res)
+        token = res["token"]
+        self.assertTrue(token)
+        before = self.get_fields()
+
+        # GET /api/fields 는 토큰 없이 열림
+        st, _, info = self.get("/api/fields")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(info["builtin_fields"]), 7)
+
+        # PUT /api/fields 는 토큰 없으면 401
+        st, _, err = self.put_fields({"builtin": {"notes": False}})
+        self.assertEqual(st, 401, err)
+        self.assertTrue(err.get("edit_lock_enabled"))
+        self.assertIn("편집 잠금", err["error"])
+        st, _, err = self.put_fields({"builtin": {"notes": False}}, token="wrong-token")
+        self.assertEqual(st, 401)
+        # /api/settings 로 우회해도 401
+        st, _, err = self.put("/api/settings", {"equipment_fields": self.payload_from(before)})
+        self.assertEqual(st, 401)
+        # 차단 중에는 설정이 바뀌지 않는다
+        self.assertEqual(self.get_fields()["builtin_fields"], before["builtin_fields"])
+
+        # 올바른 토큰이면 허용
+        st, _, ok = self.put_fields({"builtin": {"notes": False}}, token=token)
+        self.assertEqual(st, 200, ok)
+        self.assertFalse({f["key"]: f["visible"] for f in ok["builtin_fields"]}["notes"])
+
+        # 편집 잠금이 켜진 채 서버를 재시작해도 토큰 없이는 401
+        self.assertEqual(self._restart_server(), 0)
+        st, _, err = self.put_fields({"builtin": {"notes": True}})
+        self.assertEqual(st, 401)
+        st, _, err = self.put_fields({"builtin": {"notes": True}}, token=token)
+        self.assertEqual(st, 401)   # 메모리 토큰 소멸
+
+
+class TestDbMigrationAndStatic(FieldsTestCase):
+    def test_db_migration_adds_custom_fields_column(self):
+        # 서버를 멈추고 custom_fields 열이 없는 v1.2 이전 스키마 DB 로 교체
+        self._stop_server()
+        for suffix in ("", "-wal", "-shm"):
+            p = self.db_path + suffix
+            if os.path.exists(p):
+                os.remove(p)
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        con = sqlite3.connect(self.db_path)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO meta (key, value) VALUES ('seeded', '2026-01-01 00:00:00');
+                CREATE TABLE equipment (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    code TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '기타',
+                    parent_id INTEGER REFERENCES equipment(id) ON DELETE SET NULL,
+                    location TEXT NOT NULL DEFAULT '',
+                    voltage TEXT NOT NULL DEFAULT '',
+                    capacity TEXT NOT NULL DEFAULT '',
+                    current_rating TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '정상',
+                    last_inspected TEXT NOT NULL DEFAULT '',
+                    next_inspection TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    is_sample INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO equipment (name, code, category, notes, status)
+                    VALUES ('구버전 설비', 'LEGACY-1', '변압기', '마이그레이션 확인', '정상');
+                """
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        self._start_server()
+        con = sqlite3.connect(self.db_path)
+        try:
+            cols = [r[1] for r in con.execute("PRAGMA table_info(equipment)").fetchall()]
+            self.assertIn("custom_fields", cols)
+            row = con.execute("SELECT custom_fields FROM equipment WHERE code='LEGACY-1'").fetchone()
+            self.assertEqual(row[0], "{}")
+        finally:
+            con.close()
+
+        st, _, items = self.get("/api/equipment")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "구버전 설비")
+        self.assertEqual(items[0]["custom_fields"], {})
+
+        # 사용자 항목을 추가하고 구버전 DB 설비에도 값을 저장할 수 있다
+        res = self.add_custom([{"label": "제조사", "type": "text"}])
+        key = res["custom_fields"][0]["key"]
+        st, _, upd = self.put("/api/equipment/%d" % items[0]["id"], {"custom_fields": {key: "한국전기"}})
+        self.assertEqual(st, 200, upd)
+        self.assertEqual(upd["custom_fields"], {key: "한국전기"})
+        self.assertEqual(self.get_fields()["custom_fields"][0]["label"], "제조사")
+
+    def test_static_v13_frontend_and_background_scripts(self):
+        # 상단 툴바 📋 항목 설정 버튼과 모달 관련 코드
+        st, _, html_raw = self.get("/", expect_json=False)
+        html = html_raw.decode("utf-8")
+        for needle in ("항목 설정", 'id="fieldMgrBtn"', 'id="equipTableHead"', "v1.3.0"):
+            self.assertIn(needle, html, needle)
+        bundle = ""
+        for p in CSS_JS_MODULES:
+            st, _, raw = self.get(p, expect_json=False)
+            self.assertEqual(st, 200, p)
+            bundle += raw.decode("utf-8") + "\n"
+        for needle in ("/api/fields", "openFieldModal", "renderFieldModal", "새 항목 추가", "data-field-toggle",
+                       "data-field-rename", "data-field-delete", "custom_fields", "visibleCustomFields",
+                       "equipmentImportColumns", "eqFieldCfgBtn", "treeColumns"):
+            self.assertIn(needle, bundle, needle)
+        st, _, css_raw = self.get("/static/css/style.css", expect_json=False)
+        css = css_raw.decode("utf-8")
+        for needle in (".fld-item{", ".fld-toggle{", ".fld-add-grid{", ".eq-field-tools{"):
+            self.assertIn(needle, css, needle)
+
+        # 배경 실행(VBS) · 서버 종료(BAT) · 서버 시작(BAT): 순수 ASCII + CRLF
+        for fname in ("배경실행.vbs", "서버종료.bat", "서버시작.bat"):
+            path = os.path.join(BASE_DIR, fname)
+            self.assertTrue(os.path.isfile(path), fname)
+            data = open(path, "rb").read()
+            self.assertTrue(all(b < 128 for b in data), fname + " must be pure ASCII")
+            self.assertIn(b"\r\n", data, fname)
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""), fname + " must be CRLF")
+        with open(os.path.join(BASE_DIR, "배경실행.vbs"), "r", encoding="ascii") as f:
+            vbs = f.read()
+        self.assertIn("WScript.Shell", vbs)
+        self.assertIn("python\\python.exe", vbs)
+        self.assertIn("server.py --open", vbs)
+        self.assertIn(", 0, False", vbs)
+        self.assertIn("GetParentFolderName(WScript.ScriptFullName)", vbs)
+        self.assertIn("py -3 server.py --open", vbs)
+        with open(os.path.join(BASE_DIR, "서버종료.bat"), "r", encoding="ascii") as f:
+            stop_bat = f.read()
+        self.assertIn("data\\server.pid", stop_bat)
+        self.assertIn("taskkill /PID", stop_bat)
+        self.assertIn("pause", stop_bat)
+        with open(os.path.join(BASE_DIR, "서버시작.bat"), "r", encoding="ascii") as f:
+            start_bat = f.read()
+        self.assertIn("python\\python.exe", start_bat)
+        self.assertIn("v1.3.0", start_bat)
+
+        # JS 문법 검사 (esprima 가 있으면)
+        try:
+            import esprima
+        except Exception:
+            esprima = None
+        if esprima is not None:
+            for p in CSS_JS_MODULES:
+                with open(os.path.join(BASE_DIR, p.lstrip("/")), "r", encoding="utf-8") as f:
+                    try:
+                        esprima.parseScript(f.read())
+                    except Exception as e:
+                        self.fail("%s JS syntax error: %s" % (p, e))
+
+    def test_server_writes_and_removes_pid_file(self):
+        pid_path = os.path.join(os.path.dirname(self.db_path), "server.pid")
+        wait_until(lambda: os.path.isfile(pid_path), timeout=5, msg="server.pid written")
+        with open(pid_path, "r", encoding="ascii") as f:
+            self.assertEqual(f.read().strip(), str(self.proc.pid))
+
+        rc = self._stop_server()
+        self.assertIn(rc, (0, -2, 2))
+        self.assertFalse(os.path.exists(pid_path), "server.pid should be removed on clean shutdown")
+
+        self._start_server()
+        wait_until(lambda: os.path.isfile(pid_path), timeout=5, msg="server.pid rewritten")
+        with open(pid_path, "r", encoding="ascii") as f:
+            self.assertEqual(f.read().strip(), str(self.proc.pid))
+        # 재시작 후에도 정상 동작
+        st, _, ping = self.get("/api/ping")
+        self.assertEqual(st, 200)
+        self.assertEqual(ping["version"], "1.3.0")
 
 
 if __name__ == "__main__":

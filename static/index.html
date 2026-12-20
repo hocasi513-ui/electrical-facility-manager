@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>⚡ 전기 설비 관리 시스템 v1.2.1</title>
+<title>⚡ 전기 설비 관리 시스템 v1.3.0</title>
 <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
@@ -15,7 +15,7 @@
       <div class="brand-logo">⚡</div>
       <div class="brand-text">
         <h1>전기 설비 관리 시스템</h1>
-        <div class="brand-sub">ELECTRICAL FACILITY MANAGEMENT <span class="ver">v1.2.1</span></div>
+        <div class="brand-sub">ELECTRICAL FACILITY MANAGEMENT <span class="ver">v1.3.0</span></div>
       </div>
     </div>
     <div class="search-box">
@@ -49,6 +49,7 @@
       </div>
       <button id="importBtn" class="btn btn-import" type="button" title="CSV 파일·사내 AI 변환 결과를 한꺼번에 등록">📥 일괄 가져오기 (AI·엑셀)</button>
       <button id="catMgrBtn" class="btn" type="button" title="설비 분류(구분) 추가·삭제">🏷️ 설비 분류</button>
+      <button id="fieldMgrBtn" class="btn" type="button" title="설비 항목 표시·숨김 및 사용자 항목 추가">📋 항목 설정</button>
       <button id="addEquipBtn" class="btn btn-primary" type="button">➕ 설비 추가</button>
       <button id="clearSampleBtn" class="btn btn-ghost-danger" type="button">🧹 샘플 비우기</button>
     </div>
@@ -104,9 +105,7 @@
         <div class="table-wrap">
           <table class="grid tree-table">
             <thead>
-              <tr>
-                <th>설비명</th><th>코드</th><th>구분</th><th>상태</th><th>전압</th><th>정격전류</th><th>용량</th><th>최근 점검일</th><th>차기 점검일</th>
-              </tr>
+              <tr id="equipTableHead"></tr>
             </thead>
             <tbody id="equipTableBody"></tbody>
           </table>
@@ -165,7 +164,7 @@
     </div>
   </section>
 
-  <div class="page-foot">⚡ 전기 설비 관리 시스템 v1.2.1 · 사내 네트워크 전용 · 모든 자료는 서버 PC의 <span class="mono">data/facility.db</span> 에 저장됩니다.</div>
+  <div class="page-foot">⚡ 전기 설비 관리 시스템 v1.3.0 · 사내 네트워크 전용 · 모든 자료는 서버 PC의 <span class="mono">data/facility.db</span> 에 저장됩니다.</div>
 </main>
 
 <!-- ================= 모달 ================= -->

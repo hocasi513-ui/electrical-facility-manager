@@ -44,7 +44,7 @@
   function refreshAll(silent) {
     return Promise.all([
       api('/api/dashboard'), api('/api/equipment'), api('/api/parts'), api('/api/logs'),
-      api('/api/settings'), api('/api/categories')
+      api('/api/settings'), api('/api/categories'), api('/api/fields')
     ]).then(function (arr) {
       state.dashboard = arr[0];
       state.equipment = arr[1];
@@ -54,6 +54,9 @@
       if (arr[5] && arr[5].categories) {
         state.categoryInfo = arr[5];
         state.categories = arr[5].categories.slice();
+      }
+      if (arr[6] && arr[6].builtin_fields) {
+        state.fields = arr[6];
       }
       EFM.syncLockFlagsFromSettings(arr[4]);
       if (!state.expandedInit && state.equipment.length) {
@@ -89,6 +92,13 @@
     });
   }
 
+  function refreshFields() {
+    return api('/api/fields').then(function (info) {
+      if (info && info.builtin_fields) state.fields = info;
+      return info;
+    });
+  }
+
   /* ---------------- 서버 정보 / LAN 배지 ---------------- */
   function renderServerInfo() {
     var si = state.serverInfo;
@@ -107,6 +117,7 @@
   EFM.refreshAll = refreshAll;
   EFM.refreshSettings = refreshSettings;
   EFM.refreshCategories = refreshCategories;
+  EFM.refreshFields = refreshFields;
   EFM.renderServerInfo = renderServerInfo;
   EFM.refreshServerInfo = refreshServerInfo;
 })(window.EFM);

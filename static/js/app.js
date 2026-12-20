@@ -202,6 +202,7 @@
     // 상단 바
     $('#importBtn').addEventListener('click', EFM.openImportModal);
     $('#catMgrBtn').addEventListener('click', EFM.openCategoryModal);
+    $('#fieldMgrBtn').addEventListener('click', function () { EFM.openFieldModal(); });
     $('#addEquipBtn').addEventListener('click', function () { if (!EFM.ensureEditable()) return; EFM.openEquipModal(null, {}); });
     $('#clearSampleBtn').addEventListener('click', function () { if (!EFM.ensureEditable()) return; EFM.openSampleModal(); });
     $('#workerChip').addEventListener('click', EFM.openWorkerModal);

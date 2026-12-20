@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -21,13 +22,17 @@ from . import csv_io
 from .common import (
     ApiError,
     clean_str,
+    default_equipment_fields,
+    equipment_fields_info,
     now_str,
     part_is_low,
     parse_bool,
     parse_date,
     parse_int,
+    sanitize_equipment_fields,
     today_str,
     validate_category_list,
+    validate_equipment_fields,
 )
 from .config import (
     APP_NAME,
@@ -179,6 +184,7 @@ class Database:
                     last_inspected TEXT NOT NULL DEFAULT '',
                     next_inspection TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
+                    custom_fields TEXT NOT NULL DEFAULT '{}',
                     is_sample INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT ''
@@ -220,6 +226,10 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_logs_work_date ON logs(work_date);
                 """
             )
+            # v1.3 — 기존 DB 마이그레이션: equipment.custom_fields 열이 없으면 추가한다
+            cols = [r[1] for r in self.conn.execute("PRAGMA table_info(equipment)").fetchall()]
+            if "custom_fields" not in cols:
+                self.conn.execute("ALTER TABLE equipment ADD COLUMN custom_fields TEXT NOT NULL DEFAULT '{}'")
 
     def _seed_first_run(self):
         row = self.query_one("SELECT value FROM meta WHERE key='seeded'")
@@ -314,6 +324,62 @@ class FacilityStore:
             self.backup_manager.request_backup()
 
     # ------------------------------------------------------------------
+    #  설비 항목(필드) 설정 — v1.3 No-Code 동적 항목
+    # ------------------------------------------------------------------
+    def current_equipment_fields(self):
+        mgr = self.backup_manager
+        if mgr is not None:
+            return mgr.equipment_fields()
+        return default_equipment_fields()
+
+    def fields_info(self):
+        return equipment_fields_info(self.current_equipment_fields())
+
+    def update_fields(self, data):
+        """PUT /api/fields — 항목 설정 갱신. 삭제된 사용자 항목의 값은 설비에서도 정리한다."""
+        mgr = self.backup_manager
+        if mgr is None:
+            raise ApiError(500, "설정 관리자가 연결되어 있지 않습니다.")
+        before = sanitize_equipment_fields(self.current_equipment_fields())
+        new_cfg = validate_equipment_fields(data, current=before)
+        removed_keys = [c["key"] for c in before["custom"]
+                        if c["key"] not in {n["key"] for n in new_cfg["custom"]}]
+        mgr.set_equipment_fields(new_cfg)
+        if removed_keys:
+            removed_set = set(removed_keys)
+            with self.db.tx() as c:
+                rows = c.execute("SELECT id, custom_fields FROM equipment").fetchall()
+                for r in rows:
+                    cf = self._parse_custom_fields(r["custom_fields"])
+                    if any(k in cf for k in removed_set):
+                        cf = {k: v for k, v in cf.items() if k not in removed_set}
+                        c.execute("UPDATE equipment SET custom_fields=?, updated_at=? WHERE id=?",
+                                  (json.dumps(cf, ensure_ascii=False), now_str(), r["id"]))
+        self._notify_change()
+        info = self.fields_info()
+        info["changed"] = True
+        return info
+
+    @staticmethod
+    def _parse_custom_fields(raw):
+        if isinstance(raw, dict):
+            return {str(k): v for k, v in raw.items() if v is not None and str(v).strip() != ""}
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                raw = bytes(raw).decode("utf-8")
+            except UnicodeDecodeError:
+                return {}
+        if not isinstance(raw, str) or not raw.strip():
+            return {}
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(obj, dict):
+            return {}
+        return {str(k): v for k, v in obj.items() if v is not None and str(v).strip() != ""}
+
+    # ------------------------------------------------------------------
     #  설비 분류(카테고리) — v1.2 사용자 확장형
     # ------------------------------------------------------------------
     def current_categories(self):
@@ -367,10 +433,11 @@ class FacilityStore:
             raise ApiError(404, "설비를 찾을 수 없습니다. (ID %s)" % eid)
         return row
 
-    @staticmethod
-    def _equipment_dict(row):
+    @classmethod
+    def _equipment_dict(cls, row):
         d = dict(row)
         d["is_sample"] = bool(d.get("is_sample"))
+        d["custom_fields"] = cls._parse_custom_fields(d.get("custom_fields"))
         return d
 
     def list_equipment(self, q="", category="", status="", parent_id=None):
@@ -378,8 +445,8 @@ class FacilityStore:
         where, params = [], []
         if q:
             like = "%" + q + "%"
-            where.append("(e.name LIKE ? OR e.code LIKE ? OR e.category LIKE ? OR e.location LIKE ? OR e.notes LIKE ? OR e.voltage LIKE ? OR e.capacity LIKE ? OR e.status LIKE ?)")
-            params.extend([like] * 8)
+            where.append("(e.name LIKE ? OR e.code LIKE ? OR e.category LIKE ? OR e.location LIKE ? OR e.notes LIKE ? OR e.voltage LIKE ? OR e.capacity LIKE ? OR e.status LIKE ? OR e.custom_fields LIKE ?)")
+            params.extend([like] * 9)
         if category:
             where.append("e.category = ?")
             params.append(category)
@@ -438,6 +505,26 @@ class FacilityStore:
             if k in data:
                 base[k] = data[k]
 
+        # v1.3 — 사용자 항목(custom_fields) dict: 기존 값에 병합, 빈 값은 키 제거
+        if existing is not None:
+            custom_fields = self._parse_custom_fields(existing["custom_fields"])
+        else:
+            custom_fields = {}
+        if "custom_fields" in data:
+            raw_cf = data.get("custom_fields")
+            if raw_cf is None:
+                raw_cf = {}
+            if not isinstance(raw_cf, dict):
+                raise ApiError(400, "custom_fields는 JSON 객체여야 합니다. (예: {\"cf_ab12\": \"한국전기\"})")
+            for k, v in raw_cf.items():
+                key = str(k).strip()
+                if not key or len(key) > 64 or not all(ch.isalnum() or ch == "_" for ch in key):
+                    raise ApiError(400, "사용자 항목 키가 올바르지 않습니다: %s" % key)
+                if v is None or (isinstance(v, str) and v.strip() == ""):
+                    custom_fields.pop(key, None)
+                else:
+                    custom_fields[key] = clean_str(v, 500)
+
         name = clean_str(base["name"], 120)
         if not name:
             raise ApiError(400, "설비명을 입력하세요.")
@@ -466,19 +553,22 @@ class FacilityStore:
             "last_inspected": parse_date(base["last_inspected"], "최근 점검일"),
             "next_inspection": parse_date(base["next_inspection"], "차기 점검일"),
             "notes": clean_str(base["notes"], 2000),
+            "custom_fields": custom_fields,
         }
 
     def create_equipment(self, data):
         vals = self._validate_equipment(data)
         ts = now_str()
+        cf_json = json.dumps(vals["custom_fields"], ensure_ascii=False)
         with self.db.tx() as c:
             cur = c.execute(
                 """INSERT INTO equipment (name, code, category, parent_id, location, voltage, capacity,
-                       current_rating, status, last_inspected, next_inspection, notes, is_sample, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
+                       current_rating, status, last_inspected, next_inspection, notes, custom_fields,
+                       is_sample, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
                 (vals["name"], vals["code"], vals["category"], vals["parent_id"], vals["location"], vals["voltage"],
                  vals["capacity"], vals["current_rating"], vals["status"], vals["last_inspected"],
-                 vals["next_inspection"], vals["notes"], ts, ts),
+                 vals["next_inspection"], vals["notes"], cf_json, ts, ts),
             )
             new_id = cur.lastrowid
         self._notify_change()
@@ -490,14 +580,15 @@ class FacilityStore:
         if vals["parent_id"] is not None:
             if vals["parent_id"] == eid or vals["parent_id"] in self._descendant_ids(eid):
                 raise ApiError(400, "상위 설비로 자기 자신이나 하위 설비를 선택할 수 없습니다.")
+        cf_json = json.dumps(vals["custom_fields"], ensure_ascii=False)
         with self.db.tx() as c:
             c.execute(
                 """UPDATE equipment SET name=?, code=?, category=?, parent_id=?, location=?, voltage=?, capacity=?,
-                       current_rating=?, status=?, last_inspected=?, next_inspection=?, notes=?, updated_at=?
-                   WHERE id=?""",
+                       current_rating=?, status=?, last_inspected=?, next_inspection=?, notes=?, custom_fields=?,
+                       updated_at=? WHERE id=?""",
                 (vals["name"], vals["code"], vals["category"], vals["parent_id"], vals["location"], vals["voltage"],
                  vals["capacity"], vals["current_rating"], vals["status"], vals["last_inspected"],
-                 vals["next_inspection"], vals["notes"], now_str(), eid),
+                 vals["next_inspection"], vals["notes"], cf_json, now_str(), eid),
             )
         self._notify_change()
         return self.get_equipment(eid)
@@ -789,6 +880,9 @@ class FacilityStore:
         eq_rows = self.db.query_all(
             "SELECT e.*, p.name AS parent_name FROM equipment e LEFT JOIN equipment p ON p.id=e.parent_id ORDER BY e.id"
         )
+        # v1.3 — 차기 점검일 항목이 숨김(visible=false)이면 날짜 기준 경고를 집계하지 않는다
+        fields_cfg = self.current_equipment_fields()
+        next_visible = bool(((fields_cfg.get("builtin") or {}).get("next_inspection") or {}).get("visible", True))
         status_counts = {s: 0 for s in EQUIPMENT_STATUSES}
         alert_items, upcoming_items = [], []
         for r in eq_rows:
@@ -799,7 +893,7 @@ class FacilityStore:
             abnormal = e["status"] in ("점검필요", "고장")
             if abnormal:
                 reasons.append(e["status"])
-            next_i = e["next_inspection"]
+            next_i = e["next_inspection"] if next_visible else ""
             if bool(next_i) and next_i <= today_s:
                 if abnormal:
                     if next_i < today_s:
@@ -933,13 +1027,13 @@ class FacilityStore:
     #  CSV 일괄 가져오기 / 내보내기 (csv_io 모듈)
     # ------------------------------------------------------------------
     def import_template(self, typ):
-        return csv_io.import_template(typ)
+        return csv_io.import_template(typ, field_config=self.current_equipment_fields())
 
     def import_csv(self, data):
         return csv_io.run_import(self, data)
 
     def csv_payload(self, typ):
-        return csv_io.export_payload(self.db, typ, self.LOG_SELECT)
+        return csv_io.export_payload(self.db, typ, self.LOG_SELECT, field_config=self.current_equipment_fields())
 
     def export_backup_json(self):
         return {
@@ -947,6 +1041,7 @@ class FacilityStore:
             "version": APP_VERSION,
             "exported_at": now_str(),
             "categories": self.current_categories(),
+            "equipment_fields": self.current_equipment_fields(),
             "equipment": [dict(r) for r in self.db.query_all("SELECT * FROM equipment ORDER BY id")],
             "parts": [dict(r) for r in self.db.query_all("SELECT * FROM parts ORDER BY id")],
             "logs": [dict(r) for r in self.db.query_all("SELECT * FROM logs ORDER BY id")],

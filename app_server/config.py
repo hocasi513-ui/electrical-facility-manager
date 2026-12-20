@@ -12,7 +12,7 @@ import os
 import re
 
 APP_NAME = "전기 설비 관리 시스템"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 
 # 프로젝트 루트 (app_server/ 의 부모 폴더)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +29,42 @@ DEFAULT_CATEGORIES = [
 ]
 # v1.1 호환 별칭
 EQUIPMENT_CATEGORIES = list(DEFAULT_CATEGORIES)
+
+# ----------------------------------------------------------------------
+#  v1.3 — 설비 항목(필드) 동적 설정 (No-Code)
+# ----------------------------------------------------------------------
+# 항상 존재하는 핵심 항목 (표시/숨김 대상이 아니며 필수)
+EQUIPMENT_CORE_FIELDS = [
+    {"key": "name", "label": "설비명"},
+    {"key": "code", "label": "설비코드"},
+    {"key": "category", "label": "구분"},
+    {"key": "parent_id", "label": "상위설비"},
+    {"key": "status", "label": "상태"},
+]
+
+# 기본(내장) 항목 — 표시/숨김(visible)과 이름(label)을 사용자가 바꿀 수 있다.
+# import_header: 가져오기 양식 기본 머리글 / export_header: 내보내기 기본 머리글
+EQUIPMENT_BUILTIN_FIELD_DEFS = [
+    {"key": "location", "label": "설치위치", "import_header": "설치위치", "export_header": "설치 위치", "visible": True},
+    {"key": "voltage", "label": "전압", "import_header": "전압", "export_header": "전압", "visible": True},
+    {"key": "capacity", "label": "용량", "import_header": "용량", "export_header": "용량", "visible": True},
+    {"key": "current_rating", "label": "정격전류", "import_header": "정격전류", "export_header": "정격전류", "visible": True},
+    {"key": "last_inspected", "label": "최근 점검일", "import_header": "최근점검일", "export_header": "최근 점검일", "visible": True},
+    {"key": "next_inspection", "label": "차기 점검일", "import_header": "차기점검일", "export_header": "차기 점검일", "visible": True},
+    {"key": "notes", "label": "비고", "import_header": "비고", "export_header": "비고", "visible": True},
+]
+EQUIPMENT_BUILTIN_FIELDS = EQUIPMENT_BUILTIN_FIELD_DEFS  # 별칭
+EQUIPMENT_BUILTIN_KEYS = [f["key"] for f in EQUIPMENT_BUILTIN_FIELD_DEFS]
+
+# 사용자 추가 항목 규칙
+CUSTOM_FIELD_TYPES = ("text", "number", "date", "select")
+CUSTOM_FIELD_TYPE_LABELS = {"text": "텍스트", "number": "숫자", "date": "날짜", "select": "선택목록"}
+CUSTOM_FIELD_MAX_COUNT = 30
+CUSTOM_FIELD_LABEL_MAX_LEN = 40
+CUSTOM_FIELD_OPTIONS_MAX = 100
+CUSTOM_FIELD_OPTION_MAX_LEN = 60
+CUSTOM_FIELD_VALUE_MAX_LEN = 500
+CUSTOM_FIELD_KEY_PREFIX = "cf_"
 
 # 설비 분류 관리 규칙
 CATEGORY_MAX_LEN = 40          # 분류 이름 최대 길이

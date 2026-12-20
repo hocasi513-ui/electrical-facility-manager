@@ -7,7 +7,7 @@ window.EFM = window.EFM || {};
 (function (EFM) {
   'use strict';
 
-  EFM.APP_VERSION = '1.2.0';
+  EFM.APP_VERSION = '1.3.0';
   EFM.LS_WORKER = 'efm_worker';
   EFM.LS_EDIT_TOKEN = 'efm_edit_token';
 
@@ -26,11 +26,30 @@ window.EFM = window.EFM || {};
     '발전기': '⚡', 'UPS': '🔌', '외등설비': '💡', '피뢰설비': '🌩️', '기타': '⚙️'
   };
 
+  /* v1.3 설비 항목(필드) 기본값 — 실제 설정은 서버 /api/fields 의 state.fields */
+  EFM.CORE_FIELD_DEFS = [
+    { key: 'name', label: '설비명' }, { key: 'code', label: '설비코드' }, { key: 'category', label: '구분' },
+    { key: 'parent_id', label: '상위설비' }, { key: 'status', label: '상태' }
+  ];
+  EFM.DEFAULT_BUILTIN_FIELD_DEFS = [
+    { key: 'location', label: '설치위치', visible: true },
+    { key: 'voltage', label: '전압', visible: true },
+    { key: 'capacity', label: '용량', visible: true },
+    { key: 'current_rating', label: '정격전류', visible: true },
+    { key: 'last_inspected', label: '최근 점검일', visible: true },
+    { key: 'next_inspection', label: '차기 점검일', visible: true },
+    { key: 'notes', label: '비고', visible: true }
+  ];
+  EFM.FIELD_TYPE_LABELS = { text: '텍스트', number: '숫자', date: '날짜', select: '선택목록' };
+  /* 트리 표에 열로 보여 줄 기본 항목 순서 (비고는 상세 패널에만 표시) */
+  EFM.TREE_BUILTIN_ORDER = ['location', 'voltage', 'capacity', 'current_rating', 'last_inspected', 'next_inspection'];
+
   /* 전역 상태 */
   var state = {
     view: 'equipment',
     equipment: [], parts: [], logs: [],
     categories: [], categoryInfo: null,
+    fields: null,
     dashboard: null, serverInfo: null, settings: null,
     selectedId: null, detailOpen: false,
     expanded: new Set(), expandedInit: false,
@@ -95,6 +114,43 @@ window.EFM = window.EFM || {};
     if (d === 0) return { cls: 'date-over', text: esc(dateStr) + ' (오늘)' };
     if (d <= 14) return { cls: 'date-soon', text: esc(dateStr) + ' (D-' + d + ')' };
     return { cls: '', text: esc(dateStr) };
+  }
+
+  /* ---------------- 설비 항목(필드) 도우미 (v1.3) ---------------- */
+  function defaultFieldsInfo() {
+    return {
+      ok: true,
+      core_fields: EFM.CORE_FIELD_DEFS.map(function (c) { return { key: c.key, label: c.label, required: true, custom: false }; }),
+      builtin_fields: EFM.DEFAULT_BUILTIN_FIELD_DEFS.map(function (f) {
+        return { key: f.key, label: f.label, default_label: f.label, visible: f.visible !== false, custom: false };
+      }),
+      custom_fields: []
+    };
+  }
+  function getFieldsInfo() {
+    if (state.fields && state.fields.builtin_fields) return state.fields;
+    return defaultFieldsInfo();
+  }
+  function builtinFields() { return (getFieldsInfo().builtin_fields || []).slice(); }
+  function customFields() { return (getFieldsInfo().custom_fields || []).slice(); }
+  function visibleBuiltinFields() { return builtinFields().filter(function (f) { return f.visible !== false; }); }
+  function visibleCustomFields() { return customFields().filter(function (f) { return f.visible !== false; }); }
+  function builtinField(key) {
+    var list = builtinFields();
+    for (var i = 0; i < list.length; i++) if (list[i].key === key) return list[i];
+    return null;
+  }
+  function builtinVisible(key) {
+    var f = builtinField(key);
+    return !f || f.visible !== false;
+  }
+  function builtinLabel(key, fallback) {
+    var f = builtinField(key);
+    return (f && f.label) || fallback || key;
+  }
+  function applyFieldsInfo(info) {
+    if (info && info.builtin_fields) state.fields = info;
+    return state.fields;
   }
 
   /* ---------------- 설비 분류 도우미 (v1.2) ---------------- */
@@ -246,8 +302,10 @@ window.EFM = window.EFM || {};
 
   /* ---------------- 검색 일치 판정 ---------------- */
   function equipMatches(e, q) {
-    return [e.name, e.code, e.category, e.location, e.voltage, e.capacity, e.current_rating, e.status, e.notes, e.last_inspected, e.next_inspection]
-      .some(function (v) { return norm(v).indexOf(q) !== -1; });
+    var vals = [e.name, e.code, e.category, e.location, e.voltage, e.capacity, e.current_rating, e.status, e.notes, e.last_inspected, e.next_inspection];
+    var cf = e.custom_fields || {};
+    Object.keys(cf).forEach(function (k) { vals.push(cf[k]); });
+    return vals.some(function (v) { return norm(v).indexOf(q) !== -1; });
   }
   function partMatches(p, q) {
     return [p.name, p.category, p.spec, p.location, p.notes, p.equipment_name, String(p.stock_qty), String(p.min_stock)]
@@ -270,6 +328,11 @@ window.EFM = window.EFM || {};
   EFM.debounce = debounce; EFM.isMobile = isMobile;
   EFM.statusBadge = statusBadge; EFM.workBadge = workBadge; EFM.inspectionInfo = inspectionInfo;
   EFM.getCategories = getCategories; EFM.catIcon = catIcon;
+  EFM.defaultFieldsInfo = defaultFieldsInfo; EFM.getFieldsInfo = getFieldsInfo;
+  EFM.builtinFields = builtinFields; EFM.customFields = customFields;
+  EFM.visibleBuiltinFields = visibleBuiltinFields; EFM.visibleCustomFields = visibleCustomFields;
+  EFM.builtinField = builtinField; EFM.builtinVisible = builtinVisible; EFM.builtinLabel = builtinLabel;
+  EFM.applyFieldsInfo = applyFieldsInfo;
   EFM.toast = toast;
   EFM.openModal = openModal; EFM.closeModal = closeModal; EFM.setFormError = setFormError; EFM.openConfirm = openConfirm;
   EFM.copyText = copyText; EFM.fallbackCopy = fallbackCopy;

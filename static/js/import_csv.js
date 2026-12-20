@@ -37,7 +37,72 @@
   };
   var importState = { type: 'equipment', drafts: {}, preview: null, busy: false };
 
-  /* 사내 AI 변환 프롬프트 — v1.2: 설비 구분 목록을 현재 설정된 분류로 동적 생성 */
+  /* v1.3 — 현재 설정된 설비 항목(표시 중 기본 + 사용자 항목)으로 가져오기 머리글을 만든다 */
+  var BUILTIN_IMPORT_DEFAULTS = {
+    location: ['설치위치', '설치위치'], voltage: ['전압', '전압'], capacity: ['용량', '용량'],
+    current_rating: ['정격전류', '정격전류'], last_inspected: ['최근 점검일', '최근점검일'],
+    next_inspection: ['차기 점검일', '차기점검일'], notes: ['비고', '비고']
+  };
+  function equipmentImportColumns() {
+    var byKey = {};
+    EFM.builtinFields().forEach(function (f) { byKey[f.key] = f; });
+    function bcol(k) {
+      var f = byKey[k];
+      if (!f || f.visible === false) return null;
+      var pair = BUILTIN_IMPORT_DEFAULTS[k];
+      var dLabel = f.default_label || pair[0];
+      var dHeader = f.import_header || pair[1];
+      var header = (f.label && f.label !== dLabel) ? f.label : dHeader;
+      return { internal: dHeader, header: header, kind: 'builtin', key: k };
+    }
+    var cols = [
+      { internal: '설비코드', header: '설비코드', kind: 'core' },
+      { internal: '설비명', header: '설비명', kind: 'core' },
+      { internal: '구분', header: '구분', kind: 'core' },
+      { internal: '상위설비코드', header: '상위설비코드', kind: 'core' }
+    ];
+    ['location', 'voltage', 'capacity', 'current_rating'].forEach(function (k) { var c = bcol(k); if (c) cols.push(c); });
+    cols.push({ internal: '상태', header: '상태', kind: 'core' });
+    ['last_inspected', 'next_inspection'].forEach(function (k) { var c = bcol(k); if (c) cols.push(c); });
+    EFM.visibleCustomFields().forEach(function (f) {
+      cols.push({ internal: 'cf::' + f.key, header: f.label, kind: 'custom', key: f.key, field: f });
+    });
+    var n = bcol('notes'); if (n) cols.push(n);
+    return cols;
+  }
+
+  function equipmentPlaceholder() {
+    var cols = equipmentImportColumns();
+    var coreSample = { '설비코드': 'SUB-01', '설비명': '제1변전실', '구분': '변전실', '상위설비코드': '', '상태': '정상' };
+    var builtinSample = { location: '본관 지하 1층', voltage: '22.9 kV', capacity: '수전 1,000 kVA', current_rating: '', last_inspected: '2026-11-20', next_inspection: '2027-02-20', notes: '' };
+    var header = cols.map(function (c) { return c.header; }).join(',');
+    var sample = cols.map(function (c) {
+      if (c.kind === 'core') return coreSample[c.internal] || '';
+      if (c.kind === 'builtin') return builtinSample[c.key] || '';
+      var f = c.field;
+      if (f.type === 'number') return '0';
+      if (f.type === 'date') return '2026-01-01';
+      if (f.type === 'select') return (f.options && f.options[0]) || '';
+      return '예시값';
+    }).join(',');
+    return header + '\n' + sample;
+  }
+
+  function previewColumns(type) {
+    if (type !== 'equipment') return IMPORT_COLUMNS[type] || [];
+    var cols = [['code', '설비코드'], ['name', '설비명'], ['category', '구분'], ['parent_code', '상위설비코드'], ['status', '상태']];
+    var byKey = {};
+    EFM.builtinFields().forEach(function (f) { byKey[f.key] = f; });
+    ['location', 'voltage', 'capacity', 'current_rating', 'last_inspected', 'next_inspection', 'notes'].forEach(function (k) {
+      var f = byKey[k];
+      if (!f || f.visible === false) return;
+      cols.push([k, f.label]);
+    });
+    EFM.visibleCustomFields().forEach(function (f) { cols.push(['cf::' + f.key, f.label]); });
+    return cols;
+  }
+
+  /* 사내 AI 변환 프롬프트 — v1.3: 설비 구분 목록 + 현재 표시 중인 항목만 동적으로 반영 */
   function buildImportPrompt(typ) {
     if (typ === 'parts') {
       return [
@@ -85,27 +150,43 @@
       ].join('\n');
     }
     var cats = EFM.getCategories();
-    return [
-      '아래에 이어 붙일 회사 설비 자료를, 전기 설비 관리 시스템에 한꺼번에 등록할 수 있도록 CSV로 변환해 줘.',
-      '',
-      '[출력 규칙]',
-      '1. 결과는 ```csv 코드블록 하나에만 CSV로 출력해 줘. 설명 문장, 인사말, 주석은 쓰지 마.',
-      '2. 첫 줄(머리글)은 아래와 똑같이, 정확한 순서와 이름으로 써 줘:',
-      '설비코드,설비명,구분,상위설비코드,설치위치,전압,용량,정격전류,상태,최근점검일,차기점검일,비고',
-      '3. 한 행에 설비 1대. 값 안에 쉼표(,)가 있으면 반드시 큰따옴표("...")로 감싸 줘.',
-      '4. 설비코드: 자료에 코드가 있으면 그대로 쓰고, 없으면 영문 대문자·숫자·하이픈으로 짧고 겹치지 않게 만들어 줘. 예) TR-01, MDP-1, SDP-1A',
-      '5. 설비명: 필수. 예) 변압기 TR-01, 사무실 분전반',
-      '6. 구분: 다음 중 하나만: ' + cats.join(', ') + ' (수전실·배전실은 변전실, 분전반·콘센트·조명 회로는 서브판넬로. 목록에 딱 맞는 것이 없으면 새 분류 이름을 그대로 써도 되며, 등록 시 새 분류로 자동 추가됩니다)',
-      '7. 상태: 다음 중 하나만: 정상, 점검필요, 고장, 대기. 자료에 없으면 정상.',
-      '8. 상위설비코드: 이 설비를 담고 있는 상위 설비의 설비코드. 예) 변압기·메인판넬의 상위=변전실 코드, 서브판넬의 상위=메인판넬 코드. 최상위 설비(변전실 등)는 비워 두고, 상위 설비도 이 CSV에 같은 설비코드로 함께 포함해 줘.',
-      '9. 최근점검일·차기점검일: YYYY-MM-DD 형식. 모르면 비워 둬.',
-      '10. 전압·용량·정격전류: 자료의 단위 그대로. 예) 22.9 kV, 1,000 kVA, 1,200 A. 없으면 비워 둬.',
-      '11. 비고: 특이사항·메모. 없으면 비워 둬.',
-      '12. 자료에 없는 내용은 절대 지어내지 마.',
-      '',
-      '[회사 설비 자료]',
-      '(여기에 회사 자료를 붙여넣으세요)'
-    ].join('\n');
+    var cols = equipmentImportColumns();
+    var rules = [];
+    var num = 4;
+    rules.push('1. 결과는 ```csv 코드블록 하나에만 CSV로 출력해 줘. 설명 문장, 인사말, 주석은 쓰지 마.');
+    rules.push('2. 첫 줄(머리글)은 아래와 똑같이, 정확한 순서와 이름으로 써 줘:');
+    rules.push(cols.map(function (c) { return c.header; }).join(','));
+    rules.push('3. 한 행에 설비 1대. 값 안에 쉼표(,)가 있으면 반드시 큰따옴표("...")로 감싸 줘.');
+    var desc = {
+      '설비코드': '자료에 코드가 있으면 그대로 쓰고, 없으면 영문 대문자·숫자·하이픈으로 짧고 겹치지 않게 만들어 줘. 예) TR-01, MDP-1, SDP-1A',
+      '설비명': '필수. 예) 변압기 TR-01, 사무실 분전반',
+      '구분': '다음 중 하나만: ' + cats.join(', ') + ' (수전실·배전실은 변전실, 분전반·콘센트·조명 회로는 서브판넬로. 목록에 딱 맞는 것이 없으면 새 분류 이름을 그대로 써도 되며, 등록 시 새 분류로 자동 추가됩니다)',
+      '상위설비코드': '이 설비를 담고 있는 상위 설비의 설비코드. 예) 변압기·메인판넬의 상위=변전실 코드, 서브판넬의 상위=메인판넬 코드. 최상위 설비(변전실 등)는 비워 두고, 상위 설비도 이 CSV에 같은 설비코드로 함께 포함해 줘.',
+      '상태': '다음 중 하나만: 정상, 점검필요, 고장, 대기. 자료에 없으면 정상.',
+      '설치위치': '예) 본관 지하 1층 전기실. 없으면 비워 둬.',
+      '전압': '자료의 단위 그대로. 예) 22.9 kV, 380/220 V. 없으면 비워 둬.',
+      '용량': '자료의 단위 그대로. 예) 1,000 kVA. 없으면 비워 둬.',
+      '정격전류': '자료의 단위 그대로. 예) 1,200 A. 없으면 비워 둬.',
+      '최근점검일': 'YYYY-MM-DD 형식. 모르면 비워 둬.',
+      '차기점검일': 'YYYY-MM-DD 형식. 모르면 비워 둬.',
+      '비고': '특이사항·메모. 없으면 비워 둬.'
+    };
+    cols.forEach(function (c) {
+      if (c.kind === 'custom') {
+        var f = c.field;
+        var tip;
+        if (f.type === 'number') tip = '숫자만. 없으면 비워 둬.';
+        else if (f.type === 'date') tip = 'YYYY-MM-DD 형식. 모르면 비워 둬.';
+        else if (f.type === 'select') tip = '다음 중 하나만: ' + (f.options || []).join(', ') + '. 해당 없으면 비워 둬.';
+        else tip = '자유롭게 입력. 자료에 없으면 비워 둬.';
+        rules.push((num++) + '. ' + c.header + ': ' + tip);
+      } else if (desc[c.internal]) {
+        rules.push((num++) + '. ' + c.header + ': ' + desc[c.internal]);
+      }
+    });
+    rules.push((num++) + '. 자료에 없는 내용은 절대 지어내지 마.');
+    return ['아래에 이어 붙일 회사 설비 자료를, 전기 설비 관리 시스템에 한꺼번에 등록할 수 있도록 CSV로 변환해 줘.',
+      '', '[출력 규칙]'].concat(rules).concat(['', '[회사 설비 자료]', '(여기에 회사 자료를 붙여넣으세요)']).join('\n');
   }
 
   function importModalHtml() {
@@ -165,7 +246,7 @@
     var link = $('#impTemplateLink');
     if (link) link.setAttribute('href', '/api/import/template?type=' + type);
     var pv = $('#impPromptPreview'); if (pv) pv.textContent = buildImportPrompt(type);
-    if (ta) { ta.placeholder = IMPORT_META[type].placeholder; ta.value = importState.drafts[type] || ''; }
+    if (ta) { ta.placeholder = type === 'equipment' ? equipmentPlaceholder() : IMPORT_META[type].placeholder; ta.value = importState.drafts[type] || ''; }
     var f = $('#impFile'); if (f) f.value = '';
     var dw = $('#impDeductWrap'); if (dw) dw.classList.toggle('hidden', type !== 'logs');
     var mh = $('#impModeHint'); if (mh) mh.textContent = IMPORT_MODE_HINTS[type];
@@ -260,7 +341,7 @@
       msgs.push('<div class="imp-msg warn"><span class="rowtag">' + w.row + '행</span><span><b>주의</b> · ' + esc(w.message) + '</span></div>');
     });
     if (msgs.length) html += '<div class="imp-msgs">' + msgs.join('') + '</div>';
-    var cols = IMPORT_COLUMNS[res.type] || [];
+    var cols = previewColumns(res.type);
     var items = res.preview || [];
     var actLabel = { insert: '신규', update: '수정', skip: '건너뜀', error: '오류' };
     if (items.length) {
