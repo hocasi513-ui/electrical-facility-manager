@@ -4,7 +4,7 @@
 ⚡ 전기 설비 관리 시스템 v1.2 — 실행 진입점 (얇은 런처)
 --------------------------------------------------------------------
 실제 서버 코드는 app_server/ 패키지에 모듈별로 나뉘어 있다.
-  app_server/config.py   설정 상수 (버전 1.2.0, 기본 설비 분류, 경로 ...)
+  app_server/config.py   설정 상수 (버전 1.2.1, 기본 설비 분류, 경로 ...)
   app_server/common.py   공통 유틸리티 (ApiError, 파싱·검증, LAN IP ...)
   app_server/db.py       SQLite(WAL) 데이터베이스 + 설비/부품/이력/분류 저장소
   app_server/auth.py     편집 비밀번호 해시 + 해제 토큰

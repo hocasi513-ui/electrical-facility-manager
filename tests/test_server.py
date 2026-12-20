@@ -222,7 +222,7 @@ class TestStaticAndInfo(ServerTestCase):
         self.assertIn("text/html", h["content-type"])
         html = raw.decode("utf-8")
         self.assertIn("전기 설비 관리 시스템", html)
-        self.assertIn("v1.2", html)
+        self.assertIn("v1.2.1", html)
         # v1.2: index.html 은 화면 틀만 담고 CSS·JS 는 모듈 파일로 분리되어 있다
         self.assertIn('<link rel="stylesheet" href="/static/css/style.css">', html)
         for src in ("state.js", "api.js", "equipment.js", "parts.js", "logs.js", "import_csv.js", "settings_auth.js", "app.js"):
@@ -245,7 +245,7 @@ class TestStaticAndInfo(ServerTestCase):
 
         st, _, info = self.get("/api/server-info")
         self.assertEqual(st, 200)
-        self.assertEqual(info["version"], "1.2.0")
+        self.assertEqual(info["version"], "1.2.1")
         self.assertEqual(info["port"], self.port)
         self.assertEqual(os.path.abspath(info["db_path"]), os.path.abspath(self.db_path))
         self.assertTrue(info["primary_url"].startswith("http://"))
@@ -1028,7 +1028,7 @@ class TestHttpDetails(ServerTestCase):
         st, _, ping = self.get("/api/ping")
         self.assertEqual(st, 200)
         self.assertTrue(ping["ok"])
-        self.assertEqual(ping["version"], "1.2.0")
+        self.assertEqual(ping["version"], "1.2.1")
 
 
 # ======================================================================

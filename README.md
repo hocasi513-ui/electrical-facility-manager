@@ -1,4 +1,4 @@
-# ⚡ 전기 설비 관리 시스템 v1.2
+# ⚡ 전기 설비 관리 시스템 v1.2.1
 
 사내 LAN용 전기 설비(변전실·변압기·메인판넬·서브판넬·발전기·UPS·외등설비·피뢰설비·기타 ...) 관리 웹 프로그램.
 Python 3 표준 라이브러리(`http.server` + `sqlite3`)만 사용하며, Windows용 Python 3.12 포터블이 `python/` 폴더에 함께 들어 있습니다.
@@ -18,6 +18,11 @@ python server.py --port 8080 --host 0.0.0.0 --db data/facility.db
 - 기본 주소: http://localhost:8080 (동료 PC는 `http://<서버 PC IP>:8080`)
 - 사용법은 `사용설명서.txt` 참고.
 
+## v1.2.1 변경 사항
+
+- **Windows 실행 파일 `서버시작.bat` 수정**: 한글 Windows `cmd.exe`(CP949)에서 한글 주석·`echo` 문 때문에 창이 바로 닫히던 문제를 해결. `서버시작.bat`을 **순수 ASCII(CRLF)** 로 다시 작성하고, 중첩 `if (...)` 블록 대신 단순 `goto` 구조로 정리.
+- `APP_VERSION`을 `1.2.1`로 올리고 화면 표시 버전도 `v1.2.1`로 통일 (기능 변경 없음).
+
 ## v1.2 변경 사항
 
 ### 1. 모듈 분리 (깨끗한 구조)
@@ -27,7 +32,7 @@ python server.py --port 8080 --host 0.0.0.0 --db data/facility.db
 | 파일 | 역할 |
 |---|---|
 | `server.py` | CLI 진입점만 담당 (`--port`, `--host`, `--db`, `--settings`, `--open`, `--no-seed`). 포터블 Python 환경에서도 `app_server`를 찾도록 `sys.path` 보정 후 `app_server.main()` 호출 |
-| `app_server/config.py` | `APP_VERSION = "1.2.0"`, 기본 설비 분류(`DEFAULT_CATEGORIES`), 상태·작업 구분, CSV 양식, 백업·잠금 상수, 경로, 정적 MIME 표 |
+| `app_server/config.py` | `APP_VERSION = "1.2.1"`, 기본 설비 분류(`DEFAULT_CATEGORIES`), 상태·작업 구분, CSV 양식, 백업·잠금 상수, 경로, 정적 MIME 표 |
 | `app_server/common.py` | `ApiError`, 날짜·숫자·문자열 파싱/검증, 설비 분류 목록 정리·검증, LAN IP 조회, UTF-8 BOM CSV 바이트 |
 | `app_server/db.py` | SQLite(WAL) 연결·스키마·샘플 시드(`Database`), 설비 계층·부품·재고·이력 CRUD, 대시보드, 샘플 관리, 분류 조회/변경(`FacilityStore`) |
 | `app_server/auth.py` | 편집 비밀번호 해시(SHA-256 + salt)와 해제 토큰(`EditAuth`, 12시간, 메모리 보관) |

@@ -12,7 +12,7 @@ import os
 import re
 
 APP_NAME = "전기 설비 관리 시스템"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # 프로젝트 루트 (app_server/ 의 부모 폴더)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
